@@ -363,11 +363,18 @@ async function runTests() {
     assert.ok(workId.startsWith('RISK-'));
     assert.equal(issuedPass.length, 14);
 
-    // Login using generated Work ID + generated password
+    // Login using generated Work ID + generated password + matching role portal
+    const wrongRoleLogin = await req('/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: workId, password: issuedPass, role: 'lead_auditor' }),
+    });
+    assert.equal(wrongRoleLogin.status, 403);
+
     const workIdLogin = await req('/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: workId, password: issuedPass }),
+      body: JSON.stringify({ identifier: workId, password: issuedPass, role: 'risk_manager' }),
     });
     assert.equal(workIdLogin.status, 200);
     const riskMgrToken = String(workIdLogin.json.token);
@@ -394,10 +401,10 @@ async function runTests() {
     const reloginRes = await req('/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: workId, password: rotatedPass }),
+      body: JSON.stringify({ identifier: workId, password: rotatedPass, role: 'risk_manager' }),
     });
     assert.equal(reloginRes.status, 200);
-    console.log('✓ Test 15 passed: Single-admin lock, Work ID login, profession password issuance & rotation');
+    console.log('✓ Test 15 passed: Single-admin lock, role-portal Work ID login, profession password issuance & rotation');
 
     // 16. Advanced GRC Domains (M10 TPRM, M11 Policies, M12 CCM/KRI/Incidents, M13 BCM/Privacy)
     const vendorCreate = await req('/vendors', {

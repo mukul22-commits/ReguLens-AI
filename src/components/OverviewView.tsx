@@ -23,6 +23,7 @@ import type {
 } from '../types/grc.ts';
 
 export type NavSection =
+  | 'role-landing-view'
   | 'overview'
   | 'sources'
   | 'obligations'

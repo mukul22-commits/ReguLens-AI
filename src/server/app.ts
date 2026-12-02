@@ -224,12 +224,13 @@ export function createApiRouter(db: Database.Database): express.Router {
     res.status(201).json({ token, user: adminUser, team_accounts: createdUsers });
   });
 
-  // Login (supports Work ID or Email + Password)
+  // Login (supports Work ID or Email + Password, with optional role portal enforcement)
   router.post('/auth/login', (req, res) => {
-    const { identifier, email, password } = req.body as {
+    const { identifier, email, password, role } = req.body as {
       identifier?: string;
       email?: string;
       password?: string;
+      role?: UserRole;
     };
     const rawIdentifier = (identifier || email || '').trim();
     if (!rawIdentifier || !password) {
@@ -250,6 +251,13 @@ export function createApiRouter(db: Database.Database): express.Router {
 
     if (row.active !== 1) {
       res.status(403).json({ error: 'Account is deactivated. Contact the System Administrator.' });
+      return;
+    }
+
+    if (role && row.role !== role) {
+      res.status(403).json({
+        error: `Role mismatch: these credentials belong to "${row.profession}", not the selected login role.`,
+      });
       return;
     }
 
@@ -275,7 +283,11 @@ export function createApiRouter(db: Database.Database): express.Router {
       action: 'auth.login',
       resourceType: 'session',
       resourceId: user.id,
-      payload: { work_id: user.work_id, profession: user.profession },
+      payload: {
+        work_id: user.work_id,
+        profession: user.profession,
+        role_portal: role || user.role,
+      },
     });
 
     const token = signAuthToken(user);

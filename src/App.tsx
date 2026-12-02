@@ -15,9 +15,11 @@ import {
   LogOut,
   ShieldCheck,
   KeyRound,
+  UserCheck,
 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate.tsx';
 import { OverviewView, type NavSection } from './components/OverviewView.tsx';
+import { RoleLandingView } from './components/RoleLandingView.tsx';
 import { RegulatorySourcesView } from './components/RegulatorySourcesView.tsx';
 import { ObligationsControlsView } from './components/ObligationsControlsView.tsx';
 import { RiskRegisterView } from './components/RiskRegisterView.tsx';
@@ -30,7 +32,32 @@ import { AuditsRemediationView } from './components/AuditsRemediationView.tsx';
 import { AiAssistantView } from './components/AiAssistantView.tsx';
 import { AuditLedgerGovernanceView } from './components/AuditLedgerGovernanceView.tsx';
 import { apiRequest, setAuthToken } from './lib/api.ts';
-import type { AuthUser } from './types/grc.ts';
+import type { AuthUser, UserRole } from './types/grc.ts';
+
+function getDefaultSectionForRole(_role: UserRole): NavSection {
+  return 'role-landing-view';
+}
+
+function getRoleLandingLabel(role: UserRole): string {
+  switch (role) {
+    case 'admin':
+      return 'Admin Command Home';
+    case 'compliance_officer':
+      return 'Compliance Home';
+    case 'lead_auditor':
+      return 'Auditor Home';
+    case 'risk_manager':
+      return 'Risk Manager Home';
+    case 'tprm_analyst':
+      return 'TPRM Analyst Home';
+    case 'security_engineer':
+      return 'Security CCM Home';
+    case 'privacy_counsel':
+      return 'Privacy & DPO Home';
+    case 'bcm_lead':
+      return 'BCM Resilience Home';
+  }
+}
 
 interface NavItem {
   id: NavSection;
@@ -40,6 +67,7 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
+  { id: 'role-landing-view', label: 'Role Home', breadcrumb: 'Workspace / Role Landing View', icon: UserCheck },
   { id: 'overview', label: 'Executive Overview', breadcrumb: 'Workspace / Executive Overview', icon: LayoutDashboard },
   { id: 'sources', label: 'Regulatory Intelligence', breadcrumb: 'Workspace / Regulatory Ingestion & Diffs', icon: FileText },
   { id: 'obligations', label: 'Obligations & Controls', breadcrumb: 'Workspace / Traceability & Frameworks', icon: Scale },
@@ -58,7 +86,7 @@ export default function App() {
   const [checkingHealth, setCheckingHealth] = useState(true);
   const [needsBootstrap, setNeedsBootstrap] = useState(false);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
-  const [activeSection, setActiveSection] = useState<NavSection>('overview');
+  const [activeSection, setActiveSection] = useState<NavSection>('role-landing-view');
 
   // Self-service password change state
   const [showPasswordModal, setShowPasswordModal] = useState(false);
@@ -86,7 +114,7 @@ export default function App() {
   function handleSignOut() {
     setAuthToken(null);
     setCurrentUser(null);
-    setActiveSection('overview');
+    setActiveSection('role-landing-view');
     setShowPasswordModal(false);
     checkBootstrapStatus();
   }
@@ -128,6 +156,7 @@ export default function App() {
         onAuthenticated={(user) => {
           setNeedsBootstrap(false);
           setCurrentUser(user);
+          setActiveSection(getDefaultSectionForRole(user.role));
         }}
       />
     );
@@ -150,6 +179,7 @@ export default function App() {
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeSection === item.id;
+            const label = item.id === 'role-landing-view' ? getRoleLandingLabel(currentUser.role) : item.label;
             return (
               <button
                 key={item.id}
@@ -161,7 +191,7 @@ export default function App() {
                 }`}
               >
                 <Icon className="w-4 h-4 shrink-0" />
-                <span className="truncate">{item.label}</span>
+                <span className="truncate">{label}</span>
               </button>
             );
           })}
@@ -205,7 +235,9 @@ export default function App() {
       <div className="flex-1 flex flex-col min-w-0">
         <header className="h-14 bg-white border-b border-slate-200 px-6 flex items-center justify-between gap-8 shrink-0">
           <div className="text-xs font-medium text-slate-600 truncate">
-            {currentNav.breadcrumb}
+            {currentNav.id === 'role-landing-view'
+              ? `Workspace / ${currentUser.profession} Landing View`
+              : currentNav.breadcrumb}
           </div>
           <div className="flex items-center gap-3 text-xs text-slate-600 shrink-0 whitespace-nowrap">
             <span>Meridian Financial Holdings</span>
@@ -283,6 +315,9 @@ export default function App() {
             </form>
           )}
 
+          {activeSection === 'role-landing-view' && (
+            <RoleLandingView currentUser={currentUser} onNavigate={setActiveSection} />
+          )}
           {activeSection === 'overview' && <OverviewView onNavigate={setActiveSection} />}
           {activeSection === 'sources' && <RegulatorySourcesView currentUser={currentUser} />}
           {activeSection === 'obligations' && <ObligationsControlsView currentUser={currentUser} />}
