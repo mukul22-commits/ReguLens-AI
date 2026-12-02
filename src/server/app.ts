@@ -9,6 +9,7 @@ import {
   type AuthUser,
   type UserRole,
 } from '../types/grc.js';
+import { evaluatePasswordStrength } from '../lib/passwordPolicy.js';
 import { recordAuditEvent, verifyAuditLedgerIntegrity } from './auditLedger.js';
 import {
   createAuthMiddleware,
@@ -102,8 +103,13 @@ export function createApiRouter(db: Database.Database): express.Router {
       initializeSampleCorpus?: boolean;
     };
 
-    if (!adminEmail || !adminPassword || adminPassword.length < 8) {
-      res.status(400).json({ error: 'Admin email and a password of at least 8 characters are required.' });
+    if (!adminEmail || !adminPassword) {
+      res.status(400).json({ error: 'Admin email and password are required.' });
+      return;
+    }
+    const adminPwCheck = evaluatePasswordStrength(adminPassword);
+    if (!adminPwCheck.valid) {
+      res.status(400).json({ error: adminPwCheck.error });
       return;
     }
 
@@ -302,13 +308,163 @@ export function createApiRouter(db: Database.Database): express.Router {
     });
   });
 
+  // Submit an Admin Account Claim Request (requires approval from the active System Administrator)
+  router.post('/auth/admin-claims', (req, res) => {
+    const userCount = (db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number }).cnt;
+    if (userCount === 0) {
+      res.status(409).json({
+        error: 'Workspace has not been initialized yet. Use First-Run Admin Setup to establish ADMIN-0001.',
+      });
+      return;
+    }
+
+    const { applicant_name, applicant_email, department, justification, password } = req.body as {
+      applicant_name?: string;
+      applicant_email?: string;
+      department?: string;
+      justification?: string;
+      password?: string;
+    };
+
+    const cleanName = (applicant_name || '').trim();
+    const cleanEmail = (applicant_email || '').trim().toLowerCase();
+    const cleanDepartment = (department || 'Platform Security & Governance').trim();
+    const cleanJustification = (justification || '').trim();
+
+    if (cleanName.length < 2) {
+      res.status(400).json({ error: 'Full name (at least 2 characters) is required.' });
+      return;
+    }
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      res.status(400).json({ error: 'A valid work email address is required.' });
+      return;
+    }
+    if (cleanJustification.length < 8) {
+      res.status(400).json({ error: 'Please provide a clear justification (at least 8 characters) for claiming the Admin account.' });
+      return;
+    }
+    if (!password) {
+      res.status(400).json({ error: 'A strong password is required for the Admin claim request.' });
+      return;
+    }
+
+    const pwCheck = evaluatePasswordStrength(password);
+    if (!pwCheck.valid) {
+      res.status(400).json({ error: pwCheck.error });
+      return;
+    }
+
+    const existingPending = db
+      .prepare(
+        "SELECT id FROM admin_claim_requests WHERE tenant_id = ? AND LOWER(applicant_email) = ? AND status = 'pending_approval'"
+      )
+      .get(DEFAULT_TENANT_ID, cleanEmail) as { id: string } | undefined;
+
+    if (existingPending) {
+      res.status(409).json({
+        error: 'An admin claim request for this email is already pending administrator approval.',
+      });
+      return;
+    }
+
+    const id = crypto.randomUUID();
+    const claimCode = `CLM-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const cred = hashPassword(password);
+    const now = new Date().toISOString();
+
+    db.prepare(`
+      INSERT INTO admin_claim_requests (
+        id, tenant_id, claim_code, applicant_name, applicant_email, department,
+        justification, password_hash, password_salt, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?)
+    `).run(
+      id,
+      DEFAULT_TENANT_ID,
+      claimCode,
+      cleanName,
+      cleanEmail,
+      cleanDepartment || 'Platform Security & Governance',
+      cleanJustification,
+      cred.hash,
+      cred.salt,
+      now
+    );
+
+    recordAuditEvent(db, {
+      tenantId: DEFAULT_TENANT_ID,
+      actorId: `claimant:${id}`,
+      actorEmail: cleanEmail,
+      actorRole: 'applicant',
+      action: 'admin.claim_requested',
+      resourceType: 'admin_claim_request',
+      resourceId: id,
+      afterState: {
+        claim_code: claimCode,
+        applicant_email: cleanEmail,
+        applicant_name: cleanName,
+        status: 'pending_approval',
+      },
+    });
+
+    res.status(201).json({
+      claim: {
+        id,
+        tenant_id: DEFAULT_TENANT_ID,
+        claim_code: claimCode,
+        applicant_name: cleanName,
+        applicant_email: cleanEmail,
+        department: cleanDepartment || 'Platform Security & Governance',
+        justification: cleanJustification,
+        status: 'pending_approval',
+        reviewer_id: null,
+        reviewer_email: null,
+        review_note: '',
+        reviewed_at: null,
+        created_at: now,
+      },
+    });
+  });
+
+  // Check Admin Claim Approval status using Email + Claim Reference Code
+  router.post('/auth/admin-claims/status', (req, res) => {
+    const { email, claim_code } = req.body as { email?: string; claim_code?: string };
+    const cleanEmail = (email || '').trim().toLowerCase();
+    const cleanCode = (claim_code || '').trim().toUpperCase();
+
+    if (!cleanEmail || !cleanCode) {
+      res.status(400).json({ error: 'Work email and Claim Reference Code are required.' });
+      return;
+    }
+
+    const claim = db
+      .prepare(
+        `SELECT id, tenant_id, claim_code, applicant_name, applicant_email, department, justification,
+                status, reviewer_id, reviewer_email, review_note, reviewed_at, created_at
+         FROM admin_claim_requests
+         WHERE LOWER(applicant_email) = ? AND UPPER(claim_code) = ?`
+      )
+      .get(cleanEmail, cleanCode);
+
+    if (!claim) {
+      res.status(404).json({ error: 'No admin claim request found matching that email and claim code.' });
+      return;
+    }
+
+    res.json({ claim });
+  });
+
   router.post('/auth/change-password', requireAuth, (req: AuthenticatedRequest, res) => {
     const { current_password, new_password } = req.body as {
       current_password?: string;
       new_password?: string;
     };
-    if (!current_password || !new_password || new_password.length < 8) {
-      res.status(400).json({ error: 'current_password and new_password (min 8 chars) are required.' });
+    if (!current_password || !new_password) {
+      res.status(400).json({ error: 'current_password and new_password are required.' });
+      return;
+    }
+    const newPwCheck = evaluatePasswordStrength(new_password);
+    if (!newPwCheck.valid) {
+      res.status(400).json({ error: newPwCheck.error });
       return;
     }
 
@@ -400,13 +556,16 @@ export function createApiRouter(db: Database.Database): express.Router {
       return;
     }
 
-    if (password && password.trim().length > 0 && password.trim().length < 8) {
-      res.status(400).json({ error: 'Custom password must be at least 8 characters.' });
-      return;
+    if (password && password.trim().length > 0) {
+      const customPwCheck = evaluatePasswordStrength(password.trim());
+      if (!customPwCheck.valid) {
+        res.status(400).json({ error: customPwCheck.error });
+        return;
+      }
     }
 
     const issuedPassword =
-      password && password.trim().length >= 8 ? password.trim() : generateStrongPassword(14);
+      password && password.trim().length > 0 ? password.trim() : generateStrongPassword(14);
     const workId = generateUniqueWorkId(db, tenantId, profMeta.workIdPrefix);
     const resolvedProfession = (profession || profMeta.profession).trim();
     const resolvedDepartment = (department || profMeta.department).trim();
@@ -564,6 +723,212 @@ export function createApiRouter(db: Database.Database): express.Router {
     }
   );
 
+  // Admin: List and review pending/historical Admin Claim Requests
+  router.get('/admin-claims', requireAuth, requireRoles(db, ['admin']), (req: AuthenticatedRequest, res) => {
+    const claims = db
+      .prepare(
+        `SELECT id, tenant_id, claim_code, applicant_name, applicant_email, department, justification,
+                status, reviewer_id, reviewer_email, review_note, reviewed_at, created_at
+         FROM admin_claim_requests
+         WHERE tenant_id = ?
+         ORDER BY CASE WHEN status = 'pending_approval' THEN 0 ELSE 1 END, created_at DESC`
+      )
+      .all(req.user!.tenant_id);
+    res.json({ claims });
+  });
+
+  router.post(
+    '/admin-claims/:id/review',
+    requireAuth,
+    requireRoles(db, ['admin']),
+    (req: AuthenticatedRequest, res) => {
+      const tenantId = req.user!.tenant_id;
+      const { decision, review_note } = req.body as {
+        decision?: 'approved' | 'rejected';
+        review_note?: string;
+      };
+
+      if (decision !== 'approved' && decision !== 'rejected') {
+        res.status(400).json({ error: "decision must be 'approved' or 'rejected'." });
+        return;
+      }
+
+      const claimRow = db
+        .prepare('SELECT * FROM admin_claim_requests WHERE id = ? AND tenant_id = ?')
+        .get(req.params.id, tenantId) as
+        | {
+            id: string;
+            tenant_id: string;
+            claim_code: string;
+            applicant_name: string;
+            applicant_email: string;
+            department: string;
+            justification: string;
+            password_hash: string;
+            password_salt: string;
+            status: 'pending_approval' | 'approved' | 'rejected';
+            reviewer_id: string | null;
+            reviewer_email: string | null;
+            review_note: string;
+            reviewed_at: string | null;
+            created_at: string;
+          }
+        | undefined;
+
+      if (!claimRow) {
+        res.status(404).json({ error: 'Admin claim request not found.' });
+        return;
+      }
+      if (claimRow.status !== 'pending_approval') {
+        res.status(409).json({ error: `Admin claim request has already been ${claimRow.status}.` });
+        return;
+      }
+
+      const cleanNote = (review_note || '').trim();
+      const now = new Date().toISOString();
+
+      let adminTransferred = false;
+      let newAdminId: string | null = null;
+
+      const executeReview = db.transaction(() => {
+        const updateRes = db
+          .prepare(
+            `UPDATE admin_claim_requests
+             SET status = ?, reviewer_id = ?, reviewer_email = ?, review_note = ?, reviewed_at = ?
+             WHERE id = ? AND tenant_id = ? AND status = 'pending_approval'`
+          )
+          .run(decision, req.user!.id, req.user!.email, cleanNote, now, claimRow.id, tenantId);
+
+        if (updateRes.changes === 0) {
+          throw new Error('CONFLICT_ALREADY_REVIEWED');
+        }
+
+        if (decision === 'approved') {
+          const currentAdmin = db
+            .prepare("SELECT id, email, work_id FROM users WHERE tenant_id = ? AND role = 'admin'")
+            .get(tenantId) as { id: string; email: string; work_id: string | null } | undefined;
+
+          const existingApplicant = db
+            .prepare('SELECT id, role FROM users WHERE tenant_id = ? AND LOWER(email) = ?')
+            .get(tenantId, claimRow.applicant_email.toLowerCase()) as
+            | { id: string; role: UserRole }
+            | undefined;
+
+          if (currentAdmin && existingApplicant && existingApplicant.id === currentAdmin.id) {
+            db.prepare(
+              `UPDATE users
+               SET full_name = ?, department = ?, password_hash = ?, password_salt = ?, must_change_password = 0, active = 1
+               WHERE id = ? AND tenant_id = ?`
+            ).run(
+              claimRow.applicant_name,
+              claimRow.department,
+              claimRow.password_hash,
+              claimRow.password_salt,
+              currentAdmin.id,
+              tenantId
+            );
+            newAdminId = currentAdmin.id;
+            adminTransferred = false;
+          } else {
+            if (currentAdmin) {
+              const demotedWorkId = generateUniqueWorkId(db, tenantId, 'COMP');
+              db.prepare(
+                `UPDATE users
+                 SET role = 'compliance_officer', work_id = ?, profession = 'Compliance Officer', department = 'Regulatory Compliance'
+                 WHERE id = ? AND tenant_id = ?`
+              ).run(demotedWorkId, currentAdmin.id, tenantId);
+            }
+
+            if (existingApplicant) {
+              db.prepare(
+                `UPDATE users
+                 SET role = 'admin', work_id = 'ADMIN-0001', full_name = ?, profession = 'System Administrator',
+                     department = ?, password_hash = ?, password_salt = ?, must_change_password = 0, active = 1
+                 WHERE id = ? AND tenant_id = ?`
+              ).run(
+                claimRow.applicant_name,
+                claimRow.department,
+                claimRow.password_hash,
+                claimRow.password_salt,
+                existingApplicant.id,
+                tenantId
+              );
+              newAdminId = existingApplicant.id;
+            } else {
+              newAdminId = crypto.randomUUID();
+              db.prepare(
+                `INSERT INTO users (
+                  id, tenant_id, work_id, email, full_name, role, profession, department,
+                  must_change_password, password_hash, password_salt, active, created_at
+                ) VALUES (?, ?, 'ADMIN-0001', ?, ?, 'admin', 'System Administrator', ?, 0, ?, ?, 1, ?)`
+              ).run(
+                newAdminId,
+                tenantId,
+                claimRow.applicant_email.toLowerCase(),
+                claimRow.applicant_name,
+                claimRow.department,
+                claimRow.password_hash,
+                claimRow.password_salt,
+                now
+              );
+            }
+            adminTransferred = Boolean(currentAdmin);
+          }
+        }
+      });
+
+      try {
+        executeReview();
+      } catch (err) {
+        if (err instanceof Error && err.message === 'CONFLICT_ALREADY_REVIEWED') {
+          res.status(409).json({ error: 'Admin claim request has already been reviewed.' });
+          return;
+        }
+        throw err;
+      }
+
+      const updatedClaim = db
+        .prepare(
+          `SELECT id, tenant_id, claim_code, applicant_name, applicant_email, department, justification,
+                  status, reviewer_id, reviewer_email, review_note, reviewed_at, created_at
+           FROM admin_claim_requests WHERE id = ? AND tenant_id = ?`
+        )
+        .get(claimRow.id, tenantId);
+
+      const updatedCurrentUser = db
+        .prepare(
+          `SELECT id, tenant_id, work_id, email, full_name, role, profession, department, must_change_password, active, created_at
+           FROM users WHERE id = ? AND tenant_id = ?`
+        )
+        .get(req.user!.id, tenantId) as AuthUser;
+
+      recordAuditEvent(db, {
+        tenantId,
+        actorId: req.user!.id,
+        actorEmail: req.user!.email,
+        actorRole: req.user!.role,
+        action: decision === 'approved' ? 'admin.claim_approved' : 'admin.claim_rejected',
+        resourceType: 'admin_claim_request',
+        resourceId: claimRow.id,
+        beforeState: { status: 'pending_approval', claim_code: claimRow.claim_code },
+        afterState: {
+          status: decision,
+          claim_code: claimRow.claim_code,
+          applicant_email: claimRow.applicant_email,
+          new_admin_id: newAdminId,
+          admin_transferred: adminTransferred,
+        },
+        payload: { review_note: cleanNote },
+      });
+
+      res.json({
+        claim: updatedClaim,
+        admin_transferred: adminTransferred,
+        updated_current_user: updatedCurrentUser,
+      });
+    }
+  );
+
   // Dashboard Overview
   router.get('/dashboard/overview', requireAuth, (req: AuthenticatedRequest, res) => {
     const tenantId = req.user!.tenant_id;
@@ -619,6 +984,11 @@ export function createApiRouter(db: Database.Database): express.Router {
     const activeIncidents = (db.prepare("SELECT COUNT(*) as c FROM security_incidents WHERE tenant_id = ? AND containment_status != 'closed'").get(tenantId) as { c: number }).c;
     const bcmPlansTotal = (db.prepare('SELECT COUNT(*) as c FROM bcm_plans WHERE tenant_id = ?').get(tenantId) as { c: number }).c;
     const privacyRopaTotal = (db.prepare('SELECT COUNT(*) as c FROM privacy_ropa WHERE tenant_id = ?').get(tenantId) as { c: number }).c;
+    const pendingAdminClaims = (
+      db
+        .prepare("SELECT COUNT(*) as c FROM admin_claim_requests WHERE tenant_id = ? AND status = 'pending_approval'")
+        .get(tenantId) as { c: number }
+    ).c;
     const ledgerStatus = verifyAuditLedgerIntegrity(db);
 
     res.json({
@@ -650,6 +1020,7 @@ export function createApiRouter(db: Database.Database): express.Router {
         active_incidents: activeIncidents,
         bcm_plans_total: bcmPlansTotal,
         privacy_ropa_total: privacyRopaTotal,
+        pending_admin_claims: pendingAdminClaims,
         audit_events_count: ledgerStatus.total_events,
         ledger_valid: ledgerStatus.valid,
       },
@@ -1681,7 +2052,15 @@ export function createApiRouter(db: Database.Database): express.Router {
   router.post(
     '/risks/:id/tasks',
     requireAuth,
-    requireRoles(db, ['compliance_officer', 'risk_manager', 'security_engineer', 'admin']),
+    requireRoles(db, [
+      'compliance_officer',
+      'risk_manager',
+      'security_engineer',
+      'tprm_analyst',
+      'privacy_counsel',
+      'bcm_lead',
+      'admin',
+    ]),
     (req: AuthenticatedRequest, res) => {
       const tenantId = req.user!.tenant_id;
       const risk = db
@@ -1767,7 +2146,15 @@ export function createApiRouter(db: Database.Database): express.Router {
   router.patch(
     '/risks/:riskId/tasks/:taskId',
     requireAuth,
-    requireRoles(db, ['compliance_officer', 'risk_manager', 'security_engineer', 'admin']),
+    requireRoles(db, [
+      'compliance_officer',
+      'risk_manager',
+      'security_engineer',
+      'tprm_analyst',
+      'privacy_counsel',
+      'bcm_lead',
+      'admin',
+    ]),
     (req: AuthenticatedRequest, res) => {
       const tenantId = req.user!.tenant_id;
       const existing = db

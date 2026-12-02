@@ -12,6 +12,8 @@ import {
   FileCheck2,
   ServerCrash,
   ShieldCheck,
+  Plus,
+  X,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
 import type { NavSection } from './OverviewView.tsx';
@@ -22,6 +24,7 @@ import {
   type D3DonutDatum,
 } from './RoleD3Charts.tsx';
 import type {
+  AdminClaimRequest,
   AiSynthesis,
   AuditEventRecord,
   AuditFinding,
@@ -70,6 +73,7 @@ interface OverviewKpis {
   active_incidents?: number;
   bcm_plans_total?: number;
   privacy_ropa_total?: number;
+  pending_admin_claims?: number;
   audit_events_count: number;
   ledger_valid: boolean;
 }
@@ -85,6 +89,7 @@ interface RoleKpiCard {
 interface RoleLandingViewProps {
   currentUser: AuthUser;
   onNavigate: (section: NavSection) => void;
+  onCurrentUserUpdated?: (user: AuthUser) => void;
 }
 
 interface RoleHeaderConfig {
@@ -172,9 +177,14 @@ const ROLE_HEADER_CONFIG: Record<UserRole, RoleHeaderConfig> = {
   },
 };
 
-export const RoleLandingView: React.FC<RoleLandingViewProps> = ({ currentUser, onNavigate }) => {
+export const RoleLandingView: React.FC<RoleLandingViewProps> = ({
+  currentUser,
+  onNavigate,
+  onCurrentUserUpdated,
+}) => {
   const [kpis, setKpis] = useState<OverviewKpis | null>(null);
   const [users, setUsers] = useState<AuthUser[]>([]);
+  const [adminClaims, setAdminClaims] = useState<AdminClaimRequest[]>([]);
   const [events, setEvents] = useState<AuditEventRecord[]>([]);
   const [changes, setChanges] = useState<ChangeRecord[]>([]);
   const [obligations, setObligations] = useState<Obligation[]>([]);
@@ -193,36 +203,70 @@ export const RoleLandingView: React.FC<RoleLandingViewProps> = ({ currentUser, o
   const [privacyRecords, setPrivacyRecords] = useState<PrivacyRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [refreshNonce, setRefreshNonce] = useState(0);
+
+  // Create Remediation Task / Audit Finding Modal state
+  const [showRemediationModal, setShowRemediationModal] = useState(false);
+  const [submittingTask, setSubmittingTask] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
+
+  // Risk mitigation remediation fields (non-auditor roles)
+  const [selectedRiskId, setSelectedRiskId] = useState('');
+  const [taskTitle, setTaskTitle] = useState('');
+  const [taskDescription, setTaskDescription] = useState('');
+  const [taskAssignee, setTaskAssignee] = useState(currentUser.full_name);
+  const [taskDueDate, setTaskDueDate] = useState(() =>
+    new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10)
+  );
+  const [taskStatus, setTaskStatus] = useState<'todo' | 'in_progress' | 'blocked'>('todo');
+  const [taskProgressPct, setTaskProgressPct] = useState(0);
+
+  // Audit finding remediation fields (lead_auditor Separation of Duties)
+  const [selectedAuditId, setSelectedAuditId] = useState('');
+  const [findingTitle, setFindingTitle] = useState('');
+  const [findingSeverity, setFindingSeverity] = useState<'low' | 'medium' | 'high' | 'critical'>('high');
+  const [findingObservation, setFindingObservation] = useState('');
+  const [findingCorrectiveAction, setFindingCorrectiveAction] = useState('');
+  const [findingOwner, setFindingOwner] = useState('Elena Vance');
+  const [findingDueDate, setFindingDueDate] = useState(() =>
+    new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10)
+  );
 
   useEffect(() => {
     let active = true;
 
     async function loadRoleData() {
       try {
-        setLoading(true);
+        if (refreshNonce === 0) setLoading(true);
         setError(null);
 
         const basePromise = apiRequest<{ kpis: OverviewKpis }>('/dashboard/overview');
         const role = currentUser.role;
 
         if (role === 'admin') {
-          const [ov, usr, ev] = await Promise.all([
+          const [ov, usr, ev, rsk, clm] = await Promise.all([
             basePromise,
             apiRequest<{ users: AuthUser[] }>('/users'),
             apiRequest<{ events: AuditEventRecord[] }>('/audit-events'),
+            apiRequest<{ risks: RiskItem[] }>('/risks'),
+            apiRequest<{ claims: AdminClaimRequest[] }>('/admin-claims'),
           ]);
           if (!active) return;
           setKpis(ov.kpis);
           setUsers(usr.users);
           setEvents(ev.events.slice(0, 8));
+          setRisks(rsk.risks);
+          setAdminClaims(clm.claims);
         } else if (role === 'compliance_officer') {
-          const [ov, chg, obl, pol, syn, aud] = await Promise.all([
+          const [ov, chg, obl, pol, syn, aud, rsk] = await Promise.all([
             basePromise,
             apiRequest<{ changes: ChangeRecord[] }>('/changes'),
             apiRequest<{ obligations: Obligation[] }>('/obligations'),
             apiRequest<{ policies: PolicyRecord[]; exceptions: PolicyException[] }>('/policies'),
             apiRequest<{ syntheses: AiSynthesis[] }>('/ai/syntheses'),
             apiRequest<{ audits: AuditPlan[]; findings: AuditFinding[] }>('/audits'),
+            apiRequest<{ risks: RiskItem[] }>('/risks'),
           ]);
           if (!active) return;
           setKpis(ov.kpis);
@@ -232,6 +276,7 @@ export const RoleLandingView: React.FC<RoleLandingViewProps> = ({ currentUser, o
           setExceptions(pol.exceptions);
           setSyntheses(syn.syntheses);
           setFindings(aud.findings);
+          setRisks(rsk.risks);
         } else if (role === 'lead_auditor') {
           const [ov, aud, evd] = await Promise.all([
             basePromise,
@@ -254,21 +299,24 @@ export const RoleLandingView: React.FC<RoleLandingViewProps> = ({ currentUser, o
           setRisks(rsk.risks);
           setKris(kriRes.kris);
         } else if (role === 'tprm_analyst') {
-          const [ov, vnd, pol] = await Promise.all([
+          const [ov, vnd, pol, rsk] = await Promise.all([
             basePromise,
             apiRequest<{ vendors: VendorRecord[] }>('/vendors'),
             apiRequest<{ policies: PolicyRecord[]; exceptions: PolicyException[] }>('/policies'),
+            apiRequest<{ risks: RiskItem[] }>('/risks'),
           ]);
           if (!active) return;
           setKpis(ov.kpis);
           setVendors(vnd.vendors);
           setExceptions(pol.exceptions);
+          setRisks(rsk.risks);
         } else if (role === 'security_engineer') {
-          const [ov, kriRes, incRes, evdRes] = await Promise.all([
+          const [ov, kriRes, incRes, evdRes, rsk] = await Promise.all([
             basePromise,
             apiRequest<{ kris: KriMetric[]; control_tests: ControlTestRun[] }>('/kris'),
             apiRequest<{ incidents: SecurityIncident[] }>('/incidents'),
             apiRequest<{ evidence: EvidenceItem[] }>('/evidence'),
+            apiRequest<{ risks: RiskItem[] }>('/risks'),
           ]);
           if (!active) return;
           setKpis(ov.kpis);
@@ -276,12 +324,14 @@ export const RoleLandingView: React.FC<RoleLandingViewProps> = ({ currentUser, o
           setControlTests(kriRes.control_tests);
           setIncidents(incRes.incidents);
           setEvidence(evdRes.evidence);
+          setRisks(rsk.risks);
         } else if (role === 'privacy_counsel') {
-          const [ov, rpRes, polRes, oblRes] = await Promise.all([
+          const [ov, rpRes, polRes, oblRes, rsk] = await Promise.all([
             basePromise,
             apiRequest<{ bcm_plans: BcmPlan[]; privacy_records: PrivacyRecord[] }>('/resilience-privacy'),
             apiRequest<{ policies: PolicyRecord[]; exceptions: PolicyException[] }>('/policies'),
             apiRequest<{ obligations: Obligation[] }>('/obligations'),
+            apiRequest<{ risks: RiskItem[] }>('/risks'),
           ]);
           if (!active) return;
           setKpis(ov.kpis);
@@ -289,16 +339,19 @@ export const RoleLandingView: React.FC<RoleLandingViewProps> = ({ currentUser, o
           setPolicies(polRes.policies);
           setExceptions(polRes.exceptions);
           setObligations(oblRes.obligations);
+          setRisks(rsk.risks);
         } else if (role === 'bcm_lead') {
-          const [ov, rpRes, incRes] = await Promise.all([
+          const [ov, rpRes, incRes, rsk] = await Promise.all([
             basePromise,
             apiRequest<{ bcm_plans: BcmPlan[]; privacy_records: PrivacyRecord[] }>('/resilience-privacy'),
             apiRequest<{ incidents: SecurityIncident[] }>('/incidents'),
+            apiRequest<{ risks: RiskItem[] }>('/risks'),
           ]);
           if (!active) return;
           setKpis(ov.kpis);
           setBcmPlans(rpRes.bcm_plans);
           setIncidents(incRes.incidents);
+          setRisks(rsk.risks);
         }
       } catch (err) {
         if (active) setError(err instanceof Error ? err.message : 'Failed to load role workspace');
@@ -311,7 +364,105 @@ export const RoleLandingView: React.FC<RoleLandingViewProps> = ({ currentUser, o
     return () => {
       active = false;
     };
-  }, [currentUser.role]);
+  }, [currentUser.role, refreshNonce]);
+
+  function openRemediationModal() {
+    setModalError(null);
+    if (currentUser.role === 'lead_auditor') {
+      if (!selectedAuditId && audits.length > 0) {
+        setSelectedAuditId(audits[0].id);
+      }
+    } else {
+      if (!selectedRiskId && risks.length > 0) {
+        setSelectedRiskId(risks[0].id);
+      }
+      setTaskAssignee(currentUser.full_name);
+    }
+    setShowRemediationModal(true);
+  }
+
+  async function handleCreateRemediation(e: React.FormEvent) {
+    e.preventDefault();
+    setModalError(null);
+    setSubmittingTask(true);
+    try {
+      if (currentUser.role === 'lead_auditor') {
+        if (!selectedAuditId) {
+          throw new Error('Select an audit engagement first.');
+        }
+        await apiRequest('/findings', {
+          method: 'POST',
+          body: JSON.stringify({
+            audit_id: selectedAuditId,
+            title: findingTitle,
+            severity: findingSeverity,
+            observation: findingObservation,
+            corrective_action: findingCorrectiveAction,
+            action_owner: findingOwner,
+            due_date: findingDueDate,
+          }),
+        });
+        setNotice(`Remediation finding "${findingTitle.trim()}" logged and added to your assurance queue.`);
+        setFindingTitle('');
+        setFindingObservation('');
+        setFindingCorrectiveAction('');
+      } else {
+        if (!selectedRiskId) {
+          throw new Error('Select a risk item to attach the remediation task.');
+        }
+        await apiRequest(`/risks/${selectedRiskId}/tasks`, {
+          method: 'POST',
+          body: JSON.stringify({
+            title: taskTitle,
+            description: taskDescription,
+            assignee: taskAssignee,
+            due_date: taskDueDate,
+            status: taskStatus,
+            progress_pct: taskProgressPct,
+          }),
+        });
+        setNotice(`Remediation task "${taskTitle.trim()}" created and synced with your live dashboard.`);
+        setTaskTitle('');
+        setTaskDescription('');
+        setTaskStatus('todo');
+        setTaskProgressPct(0);
+      }
+      setShowRemediationModal(false);
+      setRefreshNonce((n) => n + 1);
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : 'Failed to create remediation item');
+    } finally {
+      setSubmittingTask(false);
+    }
+  }
+
+  async function handleQuickClaimReview(claim: AdminClaimRequest, decision: 'approved' | 'rejected') {
+    try {
+      const res = await apiRequest<{
+        claim: AdminClaimRequest;
+        admin_transferred: boolean;
+        updated_current_user: AuthUser;
+      }>(`/admin-claims/${claim.id}/review`, {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      });
+      if (decision === 'approved' && res.admin_transferred && res.updated_current_user) {
+        onCurrentUserUpdated?.(res.updated_current_user);
+        setNotice(
+          `Approved Admin claim ${claim.claim_code}. ADMIN-0001 transferred to ${claim.applicant_name}.`
+        );
+        return;
+      }
+      setNotice(
+        decision === 'approved'
+          ? `Approved Admin claim ${claim.claim_code}.`
+          : `Rejected Admin claim ${claim.claim_code}.`
+      );
+      setRefreshNonce((n) => n + 1);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to process admin claim');
+    }
+  }
 
   const header = ROLE_HEADER_CONFIG[currentUser.role];
   const HeaderIcon = header.icon;
@@ -402,7 +553,17 @@ export const RoleLandingView: React.FC<RoleLandingViewProps> = ({ currentUser, o
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={openRemediationModal}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-medium rounded-md transition-colors whitespace-nowrap"
+          >
+            <Plus className="w-3.5 h-3.5 text-[#2DD4BF]" />
+            <span>
+              {currentUser.role === 'lead_auditor' ? 'New Remediation Finding' : 'New Remediation Task'}
+            </span>
+          </button>
           <button
             type="button"
             onClick={() => onNavigate(header.secondaryCtaTarget)}
@@ -420,6 +581,19 @@ export const RoleLandingView: React.FC<RoleLandingViewProps> = ({ currentUser, o
           </button>
         </div>
       </div>
+
+      {notice && (
+        <div className="p-3 bg-teal-50 border border-teal-200 rounded-md flex items-center justify-between gap-3 text-xs text-teal-900">
+          <span>{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="text-teal-700 hover:text-teal-950 font-medium"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Job-Function KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -482,7 +656,65 @@ export const RoleLandingView: React.FC<RoleLandingViewProps> = ({ currentUser, o
 
       {/* Role-Specific Operational Panels */}
       {currentUser.role === 'admin' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div className="space-y-6">
+          {adminClaims.some((c) => c.status === 'pending_approval') && (
+            <div className="bg-amber-50/70 border border-amber-300 rounded-lg p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    Pending Admin Account Claim Approvals ({adminClaims.filter((c) => c.status === 'pending_approval').length})
+                  </h2>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Approve or reject unauthenticated requests to claim the System Administrator (<span className="font-mono">ADMIN-0001</span>) account.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('ledger')}
+                  className="text-xs font-medium text-[#0F766E] hover:underline whitespace-nowrap"
+                >
+                  Open Full IAM Queue →
+                </button>
+              </div>
+              <div className="space-y-2.5">
+                {adminClaims
+                  .filter((c) => c.status === 'pending_approval')
+                  .map((claim) => (
+                    <div
+                      key={claim.id}
+                      className="bg-white border border-amber-200 rounded-md p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-mono font-semibold text-slate-900">{claim.claim_code}</span>
+                          <span className="font-medium text-slate-900">{claim.applicant_name}</span>
+                          <span className="font-mono text-slate-500">{claim.applicant_email}</span>
+                        </div>
+                        <p className="text-slate-600 mt-0.5 truncate">Justification: {claim.justification}</p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleQuickClaimReview(claim, 'approved')}
+                          className="px-3 py-1.5 bg-[#0F766E] hover:bg-[#0D655E] text-white font-medium rounded-md"
+                        >
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleQuickClaimReview(claim, 'rejected')}
+                          className="px-3 py-1.5 border border-red-200 text-red-700 hover:bg-red-50 font-medium rounded-md"
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
               <div>
@@ -556,6 +788,7 @@ export const RoleLandingView: React.FC<RoleLandingViewProps> = ({ currentUser, o
                 </div>
               ))}
             </div>
+          </div>
           </div>
         </div>
       )}
@@ -1078,6 +1311,299 @@ export const RoleLandingView: React.FC<RoleLandingViewProps> = ({ currentUser, o
           View Cross-Enterprise Executive Overview →
         </button>
       </div>
+
+      {/* In-Dashboard Remediation Task / Finding Modal */}
+      {showRemediationModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="remediation-modal-title"
+        >
+          <div className="bg-white border border-slate-200 rounded-lg shadow-xl max-w-lg w-full overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4 bg-slate-50">
+              <div>
+                <h2 id="remediation-modal-title" className="text-base font-semibold text-slate-900">
+                  {currentUser.role === 'lead_auditor'
+                    ? 'Issue Audit Finding & Corrective Action'
+                    : 'Create Remediation Task'}
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Role context: {currentUser.profession} ({currentUser.work_id})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowRemediationModal(false)}
+                className="p-1.5 rounded-md text-slate-500 hover:text-slate-800 hover:bg-slate-200/60"
+                aria-label="Close modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateRemediation} className="p-6 space-y-4">
+              {modalError && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-md text-xs text-red-700">
+                  {modalError}
+                </div>
+              )}
+
+              {currentUser.role === 'lead_auditor' ? (
+                <>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Audit Engagement
+                    </label>
+                    <select
+                      required
+                      value={selectedAuditId}
+                      onChange={(e) => setSelectedAuditId(e.target.value)}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-teal-700"
+                    >
+                      {audits.length === 0 ? (
+                        <option value="">No audit plans available</option>
+                      ) : (
+                        audits.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.title} ({a.framework})
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Finding Title
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        minLength={3}
+                        value={findingTitle}
+                        onChange={(e) => setFindingTitle(e.target.value)}
+                        placeholder="e.g. Privileged PAM session timeout gap"
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">Severity</label>
+                      <select
+                        value={findingSeverity}
+                        onChange={(e) =>
+                          setFindingSeverity(e.target.value as 'low' | 'medium' | 'high' | 'critical')
+                        }
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md bg-white"
+                      >
+                        <option value="critical">Critical</option>
+                        <option value="high">High</option>
+                        <option value="medium">Medium</option>
+                        <option value="low">Low</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Audit Observation
+                    </label>
+                    <textarea
+                      required
+                      rows={2}
+                      value={findingObservation}
+                      onChange={(e) => setFindingObservation(e.target.value)}
+                      placeholder="Describe control deficiency observed during testing..."
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Required Corrective Action
+                    </label>
+                    <input
+                      type="text"
+                      value={findingCorrectiveAction}
+                      onChange={(e) => setFindingCorrectiveAction(e.target.value)}
+                      placeholder="e.g. Enforce 15-minute idle session termination"
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Remediation Owner
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={findingOwner}
+                        onChange={(e) => setFindingOwner(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Target Due Date
+                      </label>
+                      <input
+                        type="date"
+                        required
+                        value={findingDueDate}
+                        onChange={(e) => setFindingDueDate(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                      />
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Linked Risk Exposure (5×5 Register)
+                    </label>
+                    <select
+                      required
+                      value={selectedRiskId}
+                      onChange={(e) => setSelectedRiskId(e.target.value)}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-teal-700"
+                    >
+                      {risks.length === 0 ? (
+                        <option value="">No risks available</option>
+                      ) : (
+                        risks.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.title} ({r.residual_band} · {r.residual_score}/25)
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Remediation Task Title
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={3}
+                      value={taskTitle}
+                      onChange={(e) => setTaskTitle(e.target.value)}
+                      placeholder="e.g. Deploy automated WORM integrity verification check"
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Action Plan &amp; Evidence Expected
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={taskDescription}
+                      onChange={(e) => setTaskDescription(e.target.value)}
+                      placeholder="Specify implementation steps and closing evidence required..."
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Assignee
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        minLength={2}
+                        value={taskAssignee}
+                        onChange={(e) => setTaskAssignee(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Due Date
+                      </label>
+                      <input
+                        type="date"
+                        required
+                        value={taskDueDate}
+                        onChange={(e) => setTaskDueDate(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Initial Status
+                      </label>
+                      <select
+                        value={taskStatus}
+                        onChange={(e) => {
+                          const next = e.target.value as 'todo' | 'in_progress' | 'blocked';
+                          setTaskStatus(next);
+                          if (next === 'in_progress' && taskProgressPct === 0) {
+                            setTaskProgressPct(25);
+                          } else if (next === 'todo') {
+                            setTaskProgressPct(0);
+                          }
+                        }}
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md bg-white"
+                      >
+                        <option value="todo">To Do (Pending)</option>
+                        <option value="in_progress">In Progress</option>
+                        <option value="blocked">Blocked</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Progress ({taskProgressPct}%)
+                      </label>
+                      <input
+                        type="range"
+                        min={0}
+                        max={95}
+                        step={5}
+                        value={taskProgressPct}
+                        onChange={(e) => setTaskProgressPct(Number(e.target.value))}
+                        className="w-full mt-2 accent-[#0F766E]"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
+
+              <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowRemediationModal(false)}
+                  className="px-4 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-medium rounded-md"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingTask}
+                  className="px-4 py-2 bg-[#0F766E] hover:bg-[#0D655E] text-white text-xs font-medium rounded-md disabled:opacity-50"
+                >
+                  {submittingTask
+                    ? 'Saving...'
+                    : currentUser.role === 'lead_auditor'
+                      ? 'Issue Finding & Refresh View'
+                      : 'Create Remediation Task'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -1120,9 +1646,12 @@ function buildRoleKpiCards(
         {
           label: 'Pending Password Rotations',
           value: String(pendingRotation),
-          detail: 'Accounts still on Admin-issued temporary passwords',
+          detail:
+            (kpis.pending_admin_claims ?? 0) > 0
+              ? `${kpis.pending_admin_claims} Admin claim(s) awaiting your approval`
+              : 'Accounts still on Admin-issued temporary passwords',
           target: 'ledger',
-          tone: pendingRotation > 0 ? 'warn' : 'good',
+          tone: pendingRotation > 0 || (kpis.pending_admin_claims ?? 0) > 0 ? 'warn' : 'good',
         },
         {
           label: 'Practitioner Roles Staffed',

@@ -380,6 +380,14 @@ async function runTests() {
     const riskMgrToken = String(workIdLogin.json.token);
     assert.equal((workIdLogin.json.user as { must_change_password: number }).must_change_password, 1);
 
+    // Weak password rejected by server complexity policy
+    const weakPwChange = await req('/auth/change-password', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${riskMgrToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ current_password: issuedPass, new_password: 'weakpass' }),
+    });
+    assert.equal(weakPwChange.status, 400);
+
     // User self-service password change clears must_change_password
     const pwChange = await req('/auth/change-password', {
       method: 'POST',
@@ -528,7 +536,132 @@ async function runTests() {
     assert.equal(privOk.status, 201);
     console.log('✓ Test 16 passed: M10–M13 Enterprise GRC workflows (TPRM, Policies, CCM/KRIs, Incidents, BCM & Privacy)');
 
-    console.log('\nAll 16 ReguLens AI backend security & functional tests passed.');
+    // 17. Approval-gated Admin Claim workflow
+    const weakClaimRes = await req('/auth/admin-claims', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        applicant_name: 'New Admin',
+        applicant_email: 'newadmin@test.local',
+        justification: 'CISO approved administrator transfer',
+        password: 'weak',
+      }),
+    });
+    assert.equal(weakClaimRes.status, 400);
+
+    const claimRejectTargetRes = await req('/auth/admin-claims', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        applicant_name: 'Blocked Applicant',
+        applicant_email: 'blocked.applicant@test.local',
+        justification: 'Unauthorized admin claim attempt',
+        password: 'ValidClaimPassword!23',
+      }),
+    });
+    assert.equal(claimRejectTargetRes.status, 201);
+    const rejectedClaimObj = claimRejectTargetRes.json.claim as { id: string; claim_code: string };
+
+    const claimRes = await req('/auth/admin-claims', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        applicant_name: 'Priya Nair',
+        applicant_email: 'priya.admin@test.local',
+        department: 'Platform Security',
+        justification: 'Planned quarterly admin handoff approved by Governance Board',
+        password: 'PriyaAdminPassword!99',
+      }),
+    });
+    assert.equal(claimRes.status, 201);
+    const approvedClaimObj = claimRes.json.claim as { id: string; claim_code: string; status: string };
+    assert.equal(approvedClaimObj.status, 'pending_approval');
+    assert.ok(approvedClaimObj.claim_code.startsWith('CLM-'));
+
+    // Unapproved claimant cannot log in before admin approval
+    const preApprovalLogin = await req('/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        identifier: 'priya.admin@test.local',
+        password: 'PriyaAdminPassword!99',
+        role: 'admin',
+      }),
+    });
+    assert.equal(preApprovalLogin.status, 401);
+
+    // Non-admin cannot view or review admin claims
+    const nonAdminListClaims = await req('/admin-claims', {
+      headers: { Authorization: `Bearer ${compToken}` },
+    });
+    assert.equal(nonAdminListClaims.status, 403);
+
+    const nonAdminReviewClaim = await req(`/admin-claims/${approvedClaimObj.id}/review`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${compToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'approved' }),
+    });
+    assert.equal(nonAdminReviewClaim.status, 403);
+
+    // Status lookup validates both email and claim_code
+    const badLookup = await req('/auth/admin-claims/status', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'priya.admin@test.local', claim_code: 'CLM-WRONG' }),
+    });
+    assert.equal(badLookup.status, 404);
+
+    const okLookup = await req('/auth/admin-claims/status', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'priya.admin@test.local', claim_code: approvedClaimObj.claim_code }),
+    });
+    assert.equal(okLookup.status, 200);
+    assert.equal((okLookup.json.claim as { status: string }).status, 'pending_approval');
+
+    // Admin rejects first claim and approves second claim
+    const rejectAction = await req(`/admin-claims/${rejectedClaimObj.id}/review`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'rejected', review_note: 'Unverified requester' }),
+    });
+    assert.equal(rejectAction.status, 200);
+    assert.equal((rejectAction.json.claim as { status: string }).status, 'rejected');
+
+    const approveAction = await req(`/admin-claims/${approvedClaimObj.id}/review`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'approved', review_note: 'Verified handoff ticket #402' }),
+    });
+    assert.equal(approveAction.status, 200);
+    assert.equal(approveAction.json.admin_transferred, true);
+
+    // Claimant can now log in as ADMIN-0001; outgoing admin cleanly lost admin role
+    const postApprovalLogin = await req('/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        identifier: 'ADMIN-0001',
+        password: 'PriyaAdminPassword!99',
+        role: 'admin',
+      }),
+    });
+    assert.equal(postApprovalLogin.status, 200);
+    const newAdminToken = String(postApprovalLogin.json.token);
+
+    const oldAdminBlocked = await req('/admin-claims', {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(oldAdminBlocked.status, 403);
+
+    const postClaimLedgerVerify = await req('/audit-events/verify', {
+      headers: { Authorization: `Bearer ${newAdminToken}` },
+    });
+    assert.equal(postClaimLedgerVerify.status, 200);
+    assert.equal(postClaimLedgerVerify.json.valid, true);
+    console.log('✓ Test 17 passed: Approval-gated Admin Claim workflow, status checks, RBAC & transfer integrity');
+
+    console.log('\nAll 17 ReguLens AI backend security & functional tests passed.');
   } finally {
     server.close();
     db.close();

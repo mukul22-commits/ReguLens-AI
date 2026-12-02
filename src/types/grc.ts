@@ -86,6 +86,24 @@ export interface AuthUser {
   created_at: string;
 }
 
+export type AdminClaimStatus = 'pending_approval' | 'approved' | 'rejected';
+
+export interface AdminClaimRequest {
+  id: string;
+  tenant_id: string;
+  claim_code: string;
+  applicant_name: string;
+  applicant_email: string;
+  department: string;
+  justification: string;
+  status: AdminClaimStatus;
+  reviewer_id: string | null;
+  reviewer_email: string | null;
+  review_note: string;
+  reviewed_at: string | null;
+  created_at: string;
+}
+
 export interface RegulatorySource {
   id: string;
   tenant_id: string;

@@ -16,9 +16,14 @@ import {
   ShieldCheck,
   KeyRound,
   UserCheck,
+  X,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate.tsx';
+import { PasswordStrengthMeter } from './components/PasswordStrengthMeter.tsx';
 import { OverviewView, type NavSection } from './components/OverviewView.tsx';
+import { evaluatePasswordStrength } from './lib/passwordPolicy.ts';
 import { RoleLandingView } from './components/RoleLandingView.tsx';
 import { RegulatorySourcesView } from './components/RegulatorySourcesView.tsx';
 import { ObligationsControlsView } from './components/ObligationsControlsView.tsx';
@@ -92,8 +97,14 @@ export default function App() {
   const [showPasswordModal, setShowPasswordModal] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showCurrentPw, setShowCurrentPw] = useState(false);
+  const [showNewPw, setShowNewPw] = useState(false);
   const [pwError, setPwError] = useState<string | null>(null);
   const [pwNotice, setPwNotice] = useState<string | null>(null);
+
+  const newPwEval = evaluatePasswordStrength(newPassword);
+  const passwordsMatch = newPassword.length > 0 && newPassword === confirmNewPassword;
 
   async function checkBootstrapStatus() {
     try {
@@ -123,6 +134,16 @@ export default function App() {
     e.preventDefault();
     setPwError(null);
     setPwNotice(null);
+
+    if (!newPwEval.valid) {
+      setPwError(newPwEval.error || 'New password does not meet strength requirements.');
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setPwError('New password and confirmation do not match.');
+      return;
+    }
+
     try {
       await apiRequest('/auth/change-password', {
         method: 'POST',
@@ -133,6 +154,7 @@ export default function App() {
       });
       setCurrentPassword('');
       setNewPassword('');
+      setConfirmNewPassword('');
       setPwNotice('Password updated successfully.');
       setCurrentUser((prev) => (prev ? { ...prev, must_change_password: 0 } : prev));
       setShowPasswordModal(false);
@@ -271,52 +293,143 @@ export default function App() {
           )}
 
           {showPasswordModal && (
-            <form onSubmit={handleChangePassword} className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-slate-900">
-                  Update Password for {currentUser.work_id} ({currentUser.email})
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => setShowPasswordModal(false)}
-                  className="text-xs text-slate-500 hover:text-slate-800"
-                >
-                  Close
-                </button>
+            <div
+              className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="update-password-modal-title"
+            >
+              <div className="bg-white border border-slate-200 rounded-lg shadow-xl max-w-md w-full overflow-hidden">
+                <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4 bg-slate-50">
+                  <div>
+                    <h2 id="update-password-modal-title" className="text-base font-semibold text-slate-900">
+                      Update Password
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5 font-mono">
+                      {currentUser.work_id} · {currentUser.email}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowPasswordModal(false);
+                      setPwError(null);
+                    }}
+                    className="p-1.5 rounded-md text-slate-500 hover:text-slate-800 hover:bg-slate-200/60"
+                    aria-label="Close update password modal"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <form onSubmit={handleChangePassword} className="p-6 space-y-4">
+                  {pwError && (
+                    <div className="p-3 bg-red-50 border border-red-200 rounded-md text-xs text-red-700">
+                      {pwError}
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Current Password
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showCurrentPw ? 'text' : 'password'}
+                        required
+                        placeholder="Enter current password"
+                        value={currentPassword}
+                        onChange={(e) => setCurrentPassword(e.target.value)}
+                        className="w-full px-3 py-2 pr-10 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowCurrentPw((v) => !v)}
+                        aria-label={showCurrentPw ? 'Hide current password' : 'Show current password'}
+                        className="absolute inset-y-0 right-0 px-3 flex items-center text-slate-400 hover:text-slate-700"
+                      >
+                        {showCurrentPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <label className="block text-xs font-medium text-slate-700">
+                      New Password
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showNewPw ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        placeholder="Create a strong new password"
+                        value={newPassword}
+                        onChange={(e) => setNewPassword(e.target.value)}
+                        className="w-full px-3 py-2 pr-10 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowNewPw((v) => !v)}
+                        aria-label={showNewPw ? 'Hide new password' : 'Show new password'}
+                        className="absolute inset-y-0 right-0 px-3 flex items-center text-slate-400 hover:text-slate-700"
+                      >
+                        {showNewPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                    <PasswordStrengthMeter password={newPassword} />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Confirm New Password
+                    </label>
+                    <input
+                      type={showNewPw ? 'text' : 'password'}
+                      required
+                      placeholder="Re-enter new password"
+                      value={confirmNewPassword}
+                      onChange={(e) => setConfirmNewPassword(e.target.value)}
+                      className={`w-full px-3 py-2 text-sm border rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700 ${
+                        confirmNewPassword.length > 0 && !passwordsMatch
+                          ? 'border-red-300 bg-red-50/30'
+                          : 'border-slate-300'
+                      }`}
+                    />
+                    {confirmNewPassword.length > 0 && !passwordsMatch && (
+                      <p className="text-[11px] text-red-700 mt-1">Passwords do not match.</p>
+                    )}
+                  </div>
+
+                  <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowPasswordModal(false);
+                        setPwError(null);
+                      }}
+                      className="px-4 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-medium rounded-md"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={!currentPassword || !newPwEval.valid || !passwordsMatch}
+                      className="px-4 py-2 bg-[#0F766E] hover:bg-[#0D655E] text-white text-xs font-medium rounded-md disabled:opacity-50"
+                    >
+                      Save New Password
+                    </button>
+                  </div>
+                </form>
               </div>
-              {pwError && (
-                <div className="p-2.5 bg-red-50 border border-red-200 rounded text-xs text-red-700">{pwError}</div>
-              )}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <input
-                  type="password"
-                  required
-                  placeholder="Current password"
-                  value={currentPassword}
-                  onChange={(e) => setCurrentPassword(e.target.value)}
-                  className="px-3 py-1.5 text-xs border border-slate-300 rounded-md"
-                />
-                <input
-                  type="password"
-                  required
-                  minLength={8}
-                  placeholder="New password (min. 8 chars)"
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  className="px-3 py-1.5 text-xs border border-slate-300 rounded-md"
-                />
-                <button
-                  type="submit"
-                  className="px-4 py-1.5 bg-[#0F766E] hover:bg-[#0D655E] text-white text-xs font-medium rounded-md"
-                >
-                  Save New Password
-                </button>
-              </div>
-            </form>
+            </div>
           )}
 
           {activeSection === 'role-landing-view' && (
-            <RoleLandingView currentUser={currentUser} onNavigate={setActiveSection} />
+            <RoleLandingView
+              currentUser={currentUser}
+              onNavigate={setActiveSection}
+              onCurrentUserUpdated={setCurrentUser}
+            />
           )}
           {activeSection === 'overview' && <OverviewView onNavigate={setActiveSection} />}
           {activeSection === 'sources' && <RegulatorySourcesView currentUser={currentUser} />}
@@ -329,7 +442,12 @@ export default function App() {
           {activeSection === 'evidence' && <EvidenceVaultView />}
           {activeSection === 'audits' && <AuditsRemediationView currentUser={currentUser} />}
           {activeSection === 'ai' && <AiAssistantView currentUser={currentUser} />}
-          {activeSection === 'ledger' && <AuditLedgerGovernanceView currentUser={currentUser} />}
+          {activeSection === 'ledger' && (
+            <AuditLedgerGovernanceView
+              currentUser={currentUser}
+              onCurrentUserUpdated={setCurrentUser}
+            />
+          )}
         </main>
       </div>
     </div>

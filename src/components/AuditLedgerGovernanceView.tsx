@@ -1,8 +1,20 @@
 import React, { useEffect, useState } from 'react';
-import { ShieldCheck, AlertTriangle, UserPlus, KeyRound, Copy, Check, Lock } from 'lucide-react';
+import {
+  ShieldCheck,
+  AlertTriangle,
+  UserPlus,
+  KeyRound,
+  Copy,
+  Check,
+  Lock,
+  Clock,
+  CheckCircle2,
+  XCircle,
+} from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
 import {
   PROFESSION_OPTIONS,
+  type AdminClaimRequest,
   type AuditEventRecord,
   type AuthUser,
   type UserRole,
@@ -28,12 +40,16 @@ interface IssuedCredentialReceipt {
 
 interface Props {
   currentUser: AuthUser;
+  onCurrentUserUpdated?: (user: AuthUser) => void;
 }
 
-export const AuditLedgerGovernanceView: React.FC<Props> = ({ currentUser }) => {
+export const AuditLedgerGovernanceView: React.FC<Props> = ({ currentUser, onCurrentUserUpdated }) => {
   const [events, setEvents] = useState<AuditEventRecord[]>([]);
   const [verification, setVerification] = useState<LedgerVerification | null>(null);
   const [users, setUsers] = useState<AuthUser[]>([]);
+  const [adminClaims, setAdminClaims] = useState<AdminClaimRequest[]>([]);
+  const [claimNotes, setClaimNotes] = useState<Record<string, string>>({});
+  const [reviewingClaimId, setReviewingClaimId] = useState<string | null>(null);
   const [actionFilter, setActionFilter] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -66,8 +82,12 @@ export const AuditLedgerGovernanceView: React.FC<Props> = ({ currentUser }) => {
       setVerification(verRes);
 
       if (isAdmin) {
-        const usrRes = await apiRequest<{ users: AuthUser[] }>('/users');
+        const [usrRes, claimRes] = await Promise.all([
+          apiRequest<{ users: AuthUser[] }>('/users'),
+          apiRequest<{ claims: AdminClaimRequest[] }>('/admin-claims'),
+        ]);
         setUsers(usrRes.users);
+        setAdminClaims(claimRes.claims);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load audit ledger');
@@ -186,6 +206,42 @@ export const AuditLedgerGovernanceView: React.FC<Props> = ({ currentUser }) => {
     }
   }
 
+  async function handleReviewAdminClaim(claim: AdminClaimRequest, decision: 'approved' | 'rejected') {
+    setError(null);
+    setNotice(null);
+    setReviewingClaimId(claim.id);
+    try {
+      const res = await apiRequest<{
+        claim: AdminClaimRequest;
+        admin_transferred: boolean;
+        updated_current_user: AuthUser;
+      }>(`/admin-claims/${claim.id}/review`, {
+        method: 'POST',
+        body: JSON.stringify({
+          decision,
+          review_note: claimNotes[claim.id] || '',
+        }),
+      });
+      if (decision === 'approved') {
+        if (res.admin_transferred && res.updated_current_user) {
+          onCurrentUserUpdated?.(res.updated_current_user);
+          setNotice(
+            `Approved claim ${claim.claim_code}. Ownership of ADMIN-0001 transferred to ${claim.applicant_name}; your account transitioned to ${res.updated_current_user.profession} (${res.updated_current_user.work_id}).`
+          );
+          return;
+        }
+        setNotice(`Approved admin claim ${claim.claim_code} for ${claim.applicant_name}.`);
+      } else {
+        setNotice(`Rejected admin claim ${claim.claim_code} (${claim.applicant_email}).`);
+      }
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to review admin claim request');
+    } finally {
+      setReviewingClaimId(null);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200 pb-4">
@@ -284,6 +340,113 @@ export const AuditLedgerGovernanceView: React.FC<Props> = ({ currentUser }) => {
               <p className="text-slate-200 font-medium mt-1 truncate">{issuedReceipt.profession}</p>
             </div>
           </div>
+        </div>
+      )}
+
+      {isAdmin && (
+        <div
+          className={`bg-white rounded-lg border overflow-hidden ${
+            adminClaims.some((c) => c.status === 'pending_approval')
+              ? 'border-amber-300'
+              : 'border-slate-200'
+          }`}
+        >
+          <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
+            <div className="flex items-center gap-2">
+              <Clock className="w-4 h-4 text-amber-700" />
+              <h2 className="text-sm font-semibold text-slate-900">
+                Admin Account Claim Approvals
+              </h2>
+              <span className="font-mono text-xs px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-semibold">
+                {adminClaims.filter((c) => c.status === 'pending_approval').length} Pending
+              </span>
+            </div>
+            <p className="text-xs text-slate-500">
+              Requests submitted via &ldquo;Claim Admin Account&rdquo; remain inactive until approved here.
+            </p>
+          </div>
+
+          {adminClaims.length === 0 ? (
+            <div className="px-5 py-4 text-xs text-slate-500">
+              No Admin claim requests have been submitted.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {adminClaims.map((claim) => {
+                const isPending = claim.status === 'pending_approval';
+                const isBusy = reviewingClaimId === claim.id;
+                return (
+                  <div key={claim.id} className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs">
+                    <div className="space-y-1 min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-mono font-semibold text-slate-900">{claim.claim_code}</span>
+                        <span className="font-medium text-slate-900">{claim.applicant_name}</span>
+                        <span className="font-mono text-slate-500">{claim.applicant_email}</span>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[11px] font-medium uppercase ${
+                            claim.status === 'pending_approval'
+                              ? 'bg-amber-100 text-amber-900'
+                              : claim.status === 'approved'
+                                ? 'bg-emerald-100 text-emerald-900'
+                                : 'bg-red-100 text-red-900'
+                          }`}
+                        >
+                          {claim.status.replace('_', ' ')}
+                        </span>
+                      </div>
+                      <p className="text-slate-600">
+                        <span className="font-medium text-slate-700">Department:</span> {claim.department} ·{' '}
+                        <span className="font-medium text-slate-700">Justification:</span> {claim.justification}
+                      </p>
+                      <p className="text-[11px] text-slate-400 font-mono">
+                        Requested {claim.created_at.replace('T', ' ').slice(0, 19)}Z
+                        {claim.reviewed_at
+                          ? ` · Reviewed by ${claim.reviewer_email || 'Admin'} at ${claim.reviewed_at.replace('T', ' ').slice(0, 19)}Z`
+                          : ''}
+                        {claim.review_note ? ` · Note: ${claim.review_note}` : ''}
+                      </p>
+                    </div>
+
+                    {isPending ? (
+                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+                        <input
+                          type="text"
+                          placeholder="Optional approval / rejection note..."
+                          value={claimNotes[claim.id] || ''}
+                          onChange={(e) =>
+                            setClaimNotes((prev) => ({ ...prev, [claim.id]: e.target.value }))
+                          }
+                          className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-md w-56"
+                        />
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleReviewAdminClaim(claim, 'approved')}
+                          className="inline-flex items-center justify-center gap-1 px-3 py-1.5 bg-[#0F766E] hover:bg-[#0D655E] text-white font-medium rounded-md disabled:opacity-50"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>{isBusy ? 'Processing...' : 'Approve & Transfer Admin'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleReviewAdminClaim(claim, 'rejected')}
+                          className="inline-flex items-center justify-center gap-1 px-3 py-1.5 border border-red-200 text-red-700 hover:bg-red-50 font-medium rounded-md disabled:opacity-50"
+                        >
+                          <XCircle className="w-3.5 h-3.5" />
+                          <span>Reject</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="text-[11px] font-mono text-slate-500 shrink-0">
+                        Decision finalized
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 

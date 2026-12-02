@@ -43,6 +43,25 @@ export function initDatabase(customPath?: string): Database.Database {
       FOREIGN KEY (tenant_id) REFERENCES tenants(id)
     );
 
+    CREATE TABLE IF NOT EXISTS admin_claim_requests (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      claim_code TEXT NOT NULL UNIQUE,
+      applicant_name TEXT NOT NULL,
+      applicant_email TEXT NOT NULL,
+      department TEXT NOT NULL DEFAULT 'Platform Security & Governance',
+      justification TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      password_salt TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending_approval' CHECK(status IN ('pending_approval', 'approved', 'rejected')),
+      reviewer_id TEXT,
+      reviewer_email TEXT,
+      review_note TEXT NOT NULL DEFAULT '',
+      reviewed_at TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (tenant_id) REFERENCES tenants(id)
+    );
+
     CREATE TABLE IF NOT EXISTS regulatory_sources (
       id TEXT PRIMARY KEY,
       tenant_id TEXT NOT NULL,
