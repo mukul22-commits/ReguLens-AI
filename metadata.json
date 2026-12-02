@@ -1,0 +1,6 @@
+{
+  "name": "ReguLens AI",
+  "description": "Enterprise Governance, Risk & Compliance (GRC) platform connecting regulatory intelligence, obligation traceability, multi-framework controls, quantitative risk, cryptographic evidence vault, audit remediation, grounded AI synthesis, and tamper-evident audit logging.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

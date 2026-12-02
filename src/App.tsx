@@ -1,0 +1,302 @@
+import React, { useEffect, useState } from 'react';
+import {
+  LayoutDashboard,
+  FileText,
+  Scale,
+  Grid2x2,
+  Building2,
+  BookOpen,
+  Activity,
+  ServerCrash,
+  Lock,
+  ClipboardCheck,
+  Sparkles,
+  ScrollText,
+  LogOut,
+  ShieldCheck,
+  KeyRound,
+} from 'lucide-react';
+import { AuthGate } from './components/AuthGate.tsx';
+import { OverviewView, type NavSection } from './components/OverviewView.tsx';
+import { RegulatorySourcesView } from './components/RegulatorySourcesView.tsx';
+import { ObligationsControlsView } from './components/ObligationsControlsView.tsx';
+import { RiskRegisterView } from './components/RiskRegisterView.tsx';
+import { VendorRiskView } from './components/VendorRiskView.tsx';
+import { PoliciesGovernanceView } from './components/PoliciesGovernanceView.tsx';
+import { CcmIncidentsView } from './components/CcmIncidentsView.tsx';
+import { ResiliencePrivacyView } from './components/ResiliencePrivacyView.tsx';
+import { EvidenceVaultView } from './components/EvidenceVaultView.tsx';
+import { AuditsRemediationView } from './components/AuditsRemediationView.tsx';
+import { AiAssistantView } from './components/AiAssistantView.tsx';
+import { AuditLedgerGovernanceView } from './components/AuditLedgerGovernanceView.tsx';
+import { apiRequest, setAuthToken } from './lib/api.ts';
+import type { AuthUser } from './types/grc.ts';
+
+interface NavItem {
+  id: NavSection;
+  label: string;
+  breadcrumb: string;
+  icon: React.ComponentType<{ className?: string }>;
+}
+
+const NAV_ITEMS: NavItem[] = [
+  { id: 'overview', label: 'Executive Overview', breadcrumb: 'Workspace / Executive Overview', icon: LayoutDashboard },
+  { id: 'sources', label: 'Regulatory Intelligence', breadcrumb: 'Workspace / Regulatory Ingestion & Diffs', icon: FileText },
+  { id: 'obligations', label: 'Obligations & Controls', breadcrumb: 'Workspace / Traceability & Frameworks', icon: Scale },
+  { id: 'risks', label: '5×5 Risk Register', breadcrumb: 'Workspace / Quantitative Risk Register', icon: Grid2x2 },
+  { id: 'vendors', label: 'Third-Party Risk (TPRM)', breadcrumb: 'Workspace / ICT Vendor Risk & Exit Readiness', icon: Building2 },
+  { id: 'policies', label: 'Policies & Attestations', breadcrumb: 'Workspace / Policy Lifecycle & Exceptions', icon: BookOpen },
+  { id: 'ccm', label: 'CCM, KRIs & Incidents', breadcrumb: 'Workspace / Continuous Control Monitoring & SLAs', icon: Activity },
+  { id: 'resilience', label: 'BCM & Privacy (RoPA)', breadcrumb: 'Workspace / Operational Resilience & GDPR Privacy', icon: ServerCrash },
+  { id: 'evidence', label: 'Evidence Vault', breadcrumb: 'Workspace / Cryptographic Evidence Vault', icon: Lock },
+  { id: 'audits', label: 'Audits & Remediation', breadcrumb: 'Workspace / Audit & Closure Verification', icon: ClipboardCheck },
+  { id: 'ai', label: 'Grounded AI Assistant', breadcrumb: 'Workspace / Sandboxed Regulatory Synthesis', icon: Sparkles },
+  { id: 'ledger', label: 'Audit Ledger & IAM', breadcrumb: 'Workspace / Single-Admin IAM & Hash Ledger', icon: ScrollText },
+];
+
+export default function App() {
+  const [checkingHealth, setCheckingHealth] = useState(true);
+  const [needsBootstrap, setNeedsBootstrap] = useState(false);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [activeSection, setActiveSection] = useState<NavSection>('overview');
+
+  // Self-service password change state
+  const [showPasswordModal, setShowPasswordModal] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [pwError, setPwError] = useState<string | null>(null);
+  const [pwNotice, setPwNotice] = useState<string | null>(null);
+
+  async function checkBootstrapStatus() {
+    try {
+      setCheckingHealth(true);
+      const res = await apiRequest<{ needs_bootstrap: boolean }>('/health');
+      setNeedsBootstrap(res.needs_bootstrap);
+    } catch {
+      setNeedsBootstrap(false);
+    } finally {
+      setCheckingHealth(false);
+    }
+  }
+
+  useEffect(() => {
+    checkBootstrapStatus();
+  }, []);
+
+  function handleSignOut() {
+    setAuthToken(null);
+    setCurrentUser(null);
+    setActiveSection('overview');
+    setShowPasswordModal(false);
+    checkBootstrapStatus();
+  }
+
+  async function handleChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    setPwError(null);
+    setPwNotice(null);
+    try {
+      await apiRequest('/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({
+          current_password: currentPassword,
+          new_password: newPassword,
+        }),
+      });
+      setCurrentPassword('');
+      setNewPassword('');
+      setPwNotice('Password updated successfully.');
+      setCurrentUser((prev) => (prev ? { ...prev, must_change_password: 0 } : prev));
+      setShowPasswordModal(false);
+    } catch (err) {
+      setPwError(err instanceof Error ? err.message : 'Password update failed');
+    }
+  }
+
+  if (checkingHealth) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center text-sm text-slate-600">
+        Connecting to ReguLens AI governance workspace...
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <AuthGate
+        needsBootstrap={needsBootstrap}
+        onAuthenticated={(user) => {
+          setNeedsBootstrap(false);
+          setCurrentUser(user);
+        }}
+      />
+    );
+  }
+
+  const currentNav = NAV_ITEMS.find((n) => n.id === activeSection) ?? NAV_ITEMS[0];
+
+  return (
+    <div className="min-h-screen bg-[#F8FAFC] flex">
+      {/* Left Sidebar (256px) */}
+      <aside className="w-64 bg-[#0F172A] text-slate-200 flex flex-col shrink-0">
+        <div className="px-5 py-5 border-b border-slate-800 flex items-center gap-2.5">
+          <ShieldCheck className="w-5 h-5 text-[#2DD4BF] shrink-0" />
+          <span className="text-base font-semibold tracking-tight text-white whitespace-nowrap">
+            ReguLens AI
+          </span>
+        </div>
+
+        <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const isActive = activeSection === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setActiveSection(item.id)}
+                className={`w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium rounded-md transition-colors text-left ${
+                  isActive
+                    ? 'bg-[#0F766E] text-white'
+                    : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="truncate">{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="p-4 border-t border-slate-800 text-xs space-y-2.5">
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <p className="font-medium text-white truncate">{currentUser.full_name}</p>
+              <span className="font-mono text-[11px] text-[#2DD4BF] shrink-0">{currentUser.work_id}</span>
+            </div>
+            <p className="text-slate-300 truncate text-[11px] mt-0.5">{currentUser.profession}</p>
+            <p className="text-slate-400 truncate font-mono text-[11px]">{currentUser.email}</p>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setPwError(null);
+                setPwNotice(null);
+                setShowPasswordModal((v) => !v);
+              }}
+              className="flex items-center justify-center gap-1 px-2 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-md transition-colors text-[11px]"
+            >
+              <KeyRound className="w-3 h-3" />
+              <span>Password</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="flex items-center justify-center gap-1 px-2 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-md transition-colors text-[11px]"
+            >
+              <LogOut className="w-3 h-3" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <div className="flex-1 flex flex-col min-w-0">
+        <header className="h-14 bg-white border-b border-slate-200 px-6 flex items-center justify-between gap-8 shrink-0">
+          <div className="text-xs font-medium text-slate-600 truncate">
+            {currentNav.breadcrumb}
+          </div>
+          <div className="flex items-center gap-3 text-xs text-slate-600 shrink-0 whitespace-nowrap">
+            <span>Meridian Financial Holdings</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono text-[#0F766E] font-medium">{currentUser.work_id}</span>
+            <span aria-hidden="true">·</span>
+            <span className="text-slate-800 font-medium">{currentUser.profession}</span>
+          </div>
+        </header>
+
+        <main className="flex-1 p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-6">
+          {currentUser.must_change_password === 1 && !showPasswordModal && (
+            <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900">
+              <span>
+                Your Work ID (<span className="font-mono font-semibold">{currentUser.work_id}</span>) is currently using an Admin-issued temporary password. Please rotate it to a personal password.
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowPasswordModal(true)}
+                className="px-3 py-1 bg-amber-800 hover:bg-amber-900 text-white rounded font-medium"
+              >
+                Update Password
+              </button>
+            </div>
+          )}
+
+          {pwNotice && (
+            <div className="p-3 bg-teal-50 border border-teal-200 rounded-md text-xs text-teal-900">
+              {pwNotice}
+            </div>
+          )}
+
+          {showPasswordModal && (
+            <form onSubmit={handleChangePassword} className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Update Password for {currentUser.work_id} ({currentUser.email})
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setShowPasswordModal(false)}
+                  className="text-xs text-slate-500 hover:text-slate-800"
+                >
+                  Close
+                </button>
+              </div>
+              {pwError && (
+                <div className="p-2.5 bg-red-50 border border-red-200 rounded text-xs text-red-700">{pwError}</div>
+              )}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <input
+                  type="password"
+                  required
+                  placeholder="Current password"
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  className="px-3 py-1.5 text-xs border border-slate-300 rounded-md"
+                />
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  placeholder="New password (min. 8 chars)"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  className="px-3 py-1.5 text-xs border border-slate-300 rounded-md"
+                />
+                <button
+                  type="submit"
+                  className="px-4 py-1.5 bg-[#0F766E] hover:bg-[#0D655E] text-white text-xs font-medium rounded-md"
+                >
+                  Save New Password
+                </button>
+              </div>
+            </form>
+          )}
+
+          {activeSection === 'overview' && <OverviewView onNavigate={setActiveSection} />}
+          {activeSection === 'sources' && <RegulatorySourcesView currentUser={currentUser} />}
+          {activeSection === 'obligations' && <ObligationsControlsView currentUser={currentUser} />}
+          {activeSection === 'risks' && <RiskRegisterView currentUser={currentUser} />}
+          {activeSection === 'vendors' && <VendorRiskView currentUser={currentUser} />}
+          {activeSection === 'policies' && <PoliciesGovernanceView currentUser={currentUser} />}
+          {activeSection === 'ccm' && <CcmIncidentsView currentUser={currentUser} />}
+          {activeSection === 'resilience' && <ResiliencePrivacyView currentUser={currentUser} />}
+          {activeSection === 'evidence' && <EvidenceVaultView />}
+          {activeSection === 'audits' && <AuditsRemediationView currentUser={currentUser} />}
+          {activeSection === 'ai' && <AiAssistantView currentUser={currentUser} />}
+          {activeSection === 'ledger' && <AuditLedgerGovernanceView currentUser={currentUser} />}
+        </main>
+      </div>
+    </div>
+  );
+}
