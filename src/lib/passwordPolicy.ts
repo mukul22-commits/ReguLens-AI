@@ -51,3 +51,47 @@ export function evaluatePasswordStrength(password: string): PasswordStrengthEval
 
   return { rules, metCount, score, label, valid, error };
 }
+
+function secureRandomIndex(max: number): number {
+  const cryptoObj = globalThis.crypto;
+  if (!cryptoObj || typeof cryptoObj.getRandomValues !== 'function') {
+    throw new Error('Cryptographic random number generator is unavailable.');
+  }
+  const limit = Math.floor(0x100000000 / max) * max;
+  const buf = new Uint32Array(1);
+  while (true) {
+    cryptoObj.getRandomValues(buf);
+    if (buf[0] < limit) {
+      return buf[0] % max;
+    }
+  }
+}
+
+export function generateClientSecurePassword(length = 16): string {
+  const effectiveLength = Math.max(12, length);
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnopqrstuvwxyz';
+  const digits = '23456789';
+  const symbols = '!@#$%^&*-_';
+  const all = upper + lower + digits + symbols;
+
+  const chars: string[] = [
+    upper[secureRandomIndex(upper.length)],
+    lower[secureRandomIndex(lower.length)],
+    digits[secureRandomIndex(digits.length)],
+    symbols[secureRandomIndex(symbols.length)],
+  ];
+
+  for (let i = chars.length; i < effectiveLength; i++) {
+    chars.push(all[secureRandomIndex(all.length)]);
+  }
+
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = secureRandomIndex(i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+
+  return chars.join('');
+}

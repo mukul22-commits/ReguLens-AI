@@ -83,6 +83,7 @@ export interface AuthUser {
   department: string;
   must_change_password: number;
   active: number;
+  mfa_enabled: boolean;
   created_at: string;
 }
 

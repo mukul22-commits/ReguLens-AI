@@ -6,13 +6,14 @@ import { recordAuditEvent } from './auditLedger.js';
 
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
 
-function getSigningSecret(): string {
+export function getSigningSecret(): string {
   return process.env.API_SECRET_KEY && process.env.API_SECRET_KEY.length >= 16
     ? process.env.API_SECRET_KEY
     : EPHEMERAL_FALLBACK_SECRET;
 }
 
 const TOKEN_TTL_SECONDS = 480 * 60; // 480 minutes
+const MFA_CHALLENGE_TTL_SECONDS = 5 * 60; // 5 minutes
 
 export function hashPassword(password: string, existingSalt?: string): { hash: string; salt: string } {
   const salt = existingSalt || crypto.randomBytes(16).toString('hex');
@@ -69,6 +70,15 @@ interface TokenPayload {
   tenant_id: string;
   email: string;
   role: UserRole;
+  purpose?: 'access';
+  iat: number;
+  exp: number;
+}
+
+interface MfaChallengePayload {
+  sub: string;
+  tenant_id: string;
+  purpose: 'mfa_challenge';
   iat: number;
   exp: number;
 }
@@ -89,6 +99,7 @@ export function signAuthToken(user: AuthUser): string {
     tenant_id: user.tenant_id,
     email: user.email,
     role: user.role,
+    purpose: 'access',
     iat: now,
     exp: now + TOKEN_TTL_SECONDS,
   };
@@ -117,9 +128,54 @@ export function verifyAuthToken(token: string): TokenPayload | null {
     if (expectedSig.length !== providedSig.length) return null;
     if (!crypto.timingSafeEqual(expectedSig, providedSig)) return null;
 
-    const payload = JSON.parse(base64UrlDecode(payloadB64)) as TokenPayload;
+    const payload = JSON.parse(base64UrlDecode(payloadB64)) as TokenPayload & { purpose?: string };
+    if (payload.purpose && payload.purpose !== 'access') return null;
     const now = Math.floor(Date.now() / 1000);
     if (!payload.sub || !payload.exp || payload.exp < now) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+export function signMfaChallengeToken(userId: string, tenantId: string): string {
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payloadObj: MfaChallengePayload = {
+    sub: userId,
+    tenant_id: tenantId,
+    purpose: 'mfa_challenge',
+    iat: now,
+    exp: now + MFA_CHALLENGE_TTL_SECONDS,
+  };
+  const payload = base64UrlEncode(JSON.stringify(payloadObj));
+  const signature = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(`${header}.${payload}`)
+    .digest('base64url');
+  return `${header}.${payload}.${signature}`;
+}
+
+export function verifyMfaChallengeToken(token: string): MfaChallengePayload | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const [headerB64, payloadB64, sigB64] = parts;
+    const header = JSON.parse(base64UrlDecode(headerB64)) as { alg?: string };
+    if (header.alg !== 'HS256') return null;
+
+    const expectedSig = crypto
+      .createHmac('sha256', getSigningSecret())
+      .update(`${headerB64}.${payloadB64}`)
+      .digest();
+    const providedSig = Buffer.from(sigB64, 'base64url');
+    if (expectedSig.length !== providedSig.length) return null;
+    if (!crypto.timingSafeEqual(expectedSig, providedSig)) return null;
+
+    const payload = JSON.parse(base64UrlDecode(payloadB64)) as MfaChallengePayload;
+    if (payload.purpose !== 'mfa_challenge') return null;
+    const now = Math.floor(Date.now() / 1000);
+    if (!payload.sub || !payload.tenant_id || !payload.exp || payload.exp < now) return null;
     return payload;
   } catch {
     return null;
@@ -145,18 +201,21 @@ export function createAuthMiddleware(db: Database.Database) {
       return;
     }
 
-    const user = db
+    const row = db
       .prepare(
-        'SELECT id, tenant_id, work_id, email, full_name, role, profession, department, must_change_password, active, created_at FROM users WHERE id = ? AND tenant_id = ?'
+        'SELECT id, tenant_id, work_id, email, full_name, role, profession, department, must_change_password, active, mfa_enabled, created_at FROM users WHERE id = ? AND tenant_id = ?'
       )
-      .get(decoded.sub, decoded.tenant_id) as AuthUser | undefined;
+      .get(decoded.sub, decoded.tenant_id) as (Omit<AuthUser, 'mfa_enabled'> & { mfa_enabled?: number | boolean }) | undefined;
 
-    if (!user || user.active !== 1) {
+    if (!row || row.active !== 1) {
       res.status(401).json({ error: 'Account is inactive or no longer exists.' });
       return;
     }
 
-    req.user = user;
+    req.user = {
+      ...row,
+      mfa_enabled: Boolean(row.mfa_enabled),
+    };
     next();
   };
 }

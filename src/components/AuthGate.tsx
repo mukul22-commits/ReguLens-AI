@@ -19,9 +19,11 @@ import {
   XCircle,
   Copy,
   Check,
+  Wand2,
+  Smartphone,
 } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../lib/api.ts';
-import { evaluatePasswordStrength } from '../lib/passwordPolicy.ts';
+import { evaluatePasswordStrength, generateClientSecurePassword } from '../lib/passwordPolicy.ts';
 import { PasswordStrengthMeter } from './PasswordStrengthMeter.tsx';
 import {
   PROFESSION_OPTIONS,
@@ -93,6 +95,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
   const [adminName, setAdminName] = useState('Marcus Vance');
   const [adminEmail, setAdminEmail] = useState('admin@meridian.local');
   const [adminPassword, setAdminPassword] = useState('');
+  const [adminConfirmPassword, setAdminConfirmPassword] = useState('');
+  const [copiedAdminPw, setCopiedAdminPw] = useState(false);
   const [createTeamAccounts, setCreateTeamAccounts] = useState(false);
   const [complianceEmail, setComplianceEmail] = useState('compliance@meridian.local');
   const [auditorEmail, setAuditorEmail] = useState('auditor@meridian.local');
@@ -102,6 +106,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
   const [selectedRole, setSelectedRole] = useState<UserRole>('admin');
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
+  const [mfaChallenge, setMfaChallenge] = useState<{
+    mfa_token: string;
+    user_preview: { work_id: string; email: string; full_name: string; profession: string };
+  } | null>(null);
+  const [mfaCode, setMfaCode] = useState('');
 
   // Approval-gated Admin Claim fields (when workspace already has an active Admin)
   const [claimSubTab, setClaimSubTab] = useState<'request' | 'status'>('request');
@@ -114,6 +123,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
   const [showClaimPassword, setShowClaimPassword] = useState(false);
   const [submittedClaim, setSubmittedClaim] = useState<AdminClaimRequest | null>(null);
   const [copiedClaimCode, setCopiedClaimCode] = useState(false);
+  const [copiedClaimPw, setCopiedClaimPw] = useState(false);
 
   // Claim Status Lookup fields
   const [lookupEmail, setLookupEmail] = useState('');
@@ -124,14 +134,48 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
   const ActiveRoleIcon = activePortal.icon;
 
   const adminPwEval = evaluatePasswordStrength(adminPassword);
+  const adminPasswordsMatch = adminPassword.length > 0 && adminPassword === adminConfirmPassword;
   const claimPwEval = evaluatePasswordStrength(claimPassword);
   const claimPasswordsMatch = claimPassword.length > 0 && claimPassword === claimConfirmPassword;
+
+  function handleGenerateAdminPassword() {
+    const generated = generateClientSecurePassword(16);
+    setAdminPassword(generated);
+    setAdminConfirmPassword('');
+    setShowAdminPassword(true);
+    setCopiedAdminPw(false);
+    setError(null);
+  }
+
+  function handleGenerateClaimPassword() {
+    const generated = generateClientSecurePassword(16);
+    setClaimPassword(generated);
+    setClaimConfirmPassword('');
+    setShowClaimPassword(true);
+    setCopiedClaimPw(false);
+    setError(null);
+  }
+
+  async function handleCopyValue(value: string, setFlag: (v: boolean) => void) {
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setFlag(true);
+      setTimeout(() => setFlag(false), 2000);
+    } catch {
+      setFlag(false);
+    }
+  }
 
   async function handleBootstrap(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
     if (!adminPwEval.valid) {
       setError(adminPwEval.error || 'Administrator password does not meet complexity requirements.');
+      return;
+    }
+    if (!adminPasswordsMatch) {
+      setError('Administrator password and confirmation do not match.');
       return;
     }
     setLoading(true);
@@ -167,7 +211,13 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
     }
     setLoading(true);
     try {
-      const res = await apiRequest<{ token: string; user: AuthUser }>('/auth/login', {
+      const res = await apiRequest<{
+        token?: string;
+        user?: AuthUser;
+        mfa_required?: boolean;
+        mfa_token?: string;
+        user_preview?: { work_id: string; email: string; full_name: string; profession: string };
+      }>('/auth/login', {
         method: 'POST',
         body: JSON.stringify({
           identifier,
@@ -175,8 +225,18 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
           role: selectedRole,
         }),
       });
-      setAuthToken(res.token);
-      onAuthenticated(res.user);
+      if (res.mfa_required && res.mfa_token && res.user_preview) {
+        setMfaChallenge({
+          mfa_token: res.mfa_token,
+          user_preview: res.user_preview,
+        });
+        setMfaCode('');
+        return;
+      }
+      if (res.token && res.user) {
+        setAuthToken(res.token);
+        onAuthenticated(res.user);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication failed');
     } finally {
@@ -184,8 +244,34 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
     }
   }
 
+  async function handleVerifyMfaLogin(e: React.FormEvent) {
+    e.preventDefault();
+    if (!mfaChallenge) return;
+    setError(null);
+    setLoading(true);
+    try {
+      const res = await apiRequest<{ token: string; user: AuthUser }>('/auth/login/mfa', {
+        method: 'POST',
+        body: JSON.stringify({
+          mfa_token: mfaChallenge.mfa_token,
+          code: mfaCode,
+        }),
+      });
+      setAuthToken(res.token);
+      setMfaChallenge(null);
+      setMfaCode('');
+      onAuthenticated(res.user);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'MFA verification failed');
+    } finally {
+      setLoading(false);
+    }
+  }
+
   function handleSelectRole(role: UserRole) {
     setSelectedRole(role);
+    setMfaChallenge(null);
+    setMfaCode('');
     setError(null);
   }
 
@@ -390,9 +476,35 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
               </div>
 
               <div className="space-y-2.5">
-                <label className="block text-xs font-medium text-slate-700">
-                  Administrator Password
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block text-xs font-medium text-slate-700">
+                    Administrator Password
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    {adminPassword.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleCopyValue(adminPassword, setCopiedAdminPw)}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded transition-colors"
+                      >
+                        {copiedAdminPw ? (
+                          <Check className="w-3 h-3 text-emerald-700" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        <span>{copiedAdminPw ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleGenerateAdminPassword}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-[#0F766E] bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition-colors"
+                    >
+                      <Wand2 className="w-3 h-3" />
+                      <span>Generate Secure Password</span>
+                    </button>
+                  </div>
+                </div>
                 <div className="relative">
                   <input
                     type={showAdminPassword ? 'text' : 'password'}
@@ -413,6 +525,32 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
                   </button>
                 </div>
                 <PasswordStrengthMeter password={adminPassword} />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Confirm Administrator Password
+                </label>
+                <input
+                  type={showAdminPassword ? 'text' : 'password'}
+                  required
+                  placeholder="Re-enter administrator password to confirm"
+                  value={adminConfirmPassword}
+                  onChange={(e) => setAdminConfirmPassword(e.target.value)}
+                  className={`w-full px-3 py-2 text-sm border rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700 ${
+                    adminConfirmPassword.length > 0 && !adminPasswordsMatch
+                      ? 'border-red-300 bg-red-50/30'
+                      : 'border-slate-300'
+                  }`}
+                />
+                {adminConfirmPassword.length > 0 && !adminPasswordsMatch && (
+                  <p className="text-[11px] text-red-700 mt-1">Passwords do not match.</p>
+                )}
+                {adminPassword.length > 0 && adminConfirmPassword.length === 0 && (
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Re-enter the password above to confirm before claiming Admin access.
+                  </p>
+                )}
               </div>
 
               <div className="border-t border-slate-200 pt-4 space-y-3">
@@ -474,7 +612,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
 
               <button
                 type="submit"
-                disabled={loading || !adminPwEval.valid}
+                disabled={loading || !adminPwEval.valid || !adminPasswordsMatch}
                 className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-[#0F766E] hover:bg-[#0D655E] text-white text-sm font-medium rounded-md transition-colors disabled:opacity-50"
               >
                 <Lock className="w-4 h-4" />
@@ -651,9 +789,35 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
                     </div>
 
                     <div className="space-y-2.5">
-                      <label className="block text-xs font-medium text-slate-700">
-                        Proposed Administrator Password
-                      </label>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="block text-xs font-medium text-slate-700">
+                          Proposed Administrator Password
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          {claimPassword.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => handleCopyValue(claimPassword, setCopiedClaimPw)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded transition-colors"
+                            >
+                              {copiedClaimPw ? (
+                                <Check className="w-3 h-3 text-emerald-700" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
+                              <span>{copiedClaimPw ? 'Copied' : 'Copy'}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleGenerateClaimPassword}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-[#0F766E] bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition-colors"
+                          >
+                            <Wand2 className="w-3 h-3" />
+                            <span>Generate Secure Password</span>
+                          </button>
+                        </div>
+                      </div>
                       <div className="relative">
                         <input
                           type={showClaimPassword ? 'text' : 'password'}
@@ -683,7 +847,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
                       <input
                         type={showClaimPassword ? 'text' : 'password'}
                         required
-                        placeholder="Re-enter proposed password"
+                        placeholder="Re-enter proposed password to confirm"
                         value={claimConfirmPassword}
                         onChange={(e) => setClaimConfirmPassword(e.target.value)}
                         className={`w-full px-3 py-2 text-sm border rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700 ${
@@ -694,6 +858,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
                       />
                       {claimConfirmPassword.length > 0 && !claimPasswordsMatch && (
                         <p className="text-[11px] text-red-700 mt-1">Passwords do not match.</p>
+                      )}
+                      {claimPassword.length > 0 && claimConfirmPassword.length === 0 && (
+                        <p className="text-[11px] text-slate-500 mt-1">
+                          Re-enter the password above to confirm before submitting your claim.
+                        </p>
                       )}
                     </div>
 
@@ -900,63 +1069,123 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, onAuthentica
                 </div>
               )}
 
-              {/* Step 2: Role-Tailored Credentials Form */}
-              <form onSubmit={handleLogin} className="space-y-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                    {selectedRole === 'admin'
-                      ? 'Administrator Work ID or Email'
-                      : `Admin-Provided ${activePortal.shortLabel} Work ID or Email`}
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={identifier}
-                    onChange={(e) => setIdentifier(e.target.value)}
-                    placeholder={`e.g. ${activePortal.sampleWorkId} or ${activePortal.sampleEmail}`}
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700"
-                  />
-                </div>
+              {/* Step 2: Role-Tailored Credentials Form or TOTP MFA Challenge */}
+              {mfaChallenge ? (
+                <form onSubmit={handleVerifyMfaLogin} className="space-y-4">
+                  <div className="p-4 bg-teal-50/70 border border-teal-200 rounded-md flex items-start gap-3">
+                    <Smartphone className="w-5 h-5 text-[#0F766E] shrink-0 mt-0.5" />
+                    <div className="text-xs text-slate-700 space-y-1">
+                      <p className="font-semibold text-slate-900">
+                        Two-Factor Authentication Required
+                      </p>
+                      <p>
+                        Enter the 6-digit code from your authenticator app for{' '}
+                        <span className="font-mono font-semibold text-slate-900">
+                          {mfaChallenge.user_preview.work_id}
+                        </span>{' '}
+                        ({mfaChallenge.user_preview.email}).
+                      </p>
+                    </div>
+                  </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                    {selectedRole === 'admin' ? 'Administrator Password' : 'Admin-Provided Password'}
-                  </label>
-                  <div className="relative">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      6-Digit Authenticator Code (TOTP)
+                    </label>
                     <input
-                      type={showPassword ? 'text' : 'password'}
+                      type="text"
+                      inputMode="numeric"
+                      pattern="\d{6}"
+                      maxLength={6}
                       required
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder={
-                        selectedRole === 'admin'
-                          ? 'Enter sole Administrator password'
-                          : 'Enter the password issued by your System Administrator'
-                      }
-                      className="w-full px-3 py-2 pr-10 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700"
+                      autoFocus
+                      placeholder="000000"
+                      value={mfaCode}
+                      onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      className="w-full px-3 py-2.5 text-base font-mono tracking-[0.4em] text-center border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700"
                     />
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row gap-2.5">
                     <button
                       type="button"
-                      onClick={() => setShowPassword((v) => !v)}
-                      aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      className="absolute inset-y-0 right-0 px-3 flex items-center text-slate-400 hover:text-slate-700"
+                      onClick={() => {
+                        setMfaChallenge(null);
+                        setMfaCode('');
+                        setError(null);
+                      }}
+                      className="px-4 py-2.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-medium rounded-md"
                     >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      ← Back to Password Sign In
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={loading || mfaCode.length !== 6}
+                      className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 bg-[#0F766E] hover:bg-[#0D655E] text-white text-sm font-medium rounded-md transition-colors disabled:opacity-50"
+                    >
+                      <ShieldCheck className="w-4 h-4" />
+                      <span>{loading ? 'Verifying Code...' : 'Verify Code & Sign In'}</span>
                     </button>
                   </div>
-                </div>
+                </form>
+              ) : (
+                <form onSubmit={handleLogin} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      {selectedRole === 'admin'
+                        ? 'Administrator Work ID or Email'
+                        : `Admin-Provided ${activePortal.shortLabel} Work ID or Email`}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={identifier}
+                      onChange={(e) => setIdentifier(e.target.value)}
+                      placeholder={`e.g. ${activePortal.sampleWorkId} or ${activePortal.sampleEmail}`}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700"
+                    />
+                  </div>
 
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-[#0F766E] hover:bg-[#0D655E] text-white text-sm font-medium rounded-md transition-colors disabled:opacity-50"
-                >
-                  <ArrowRight className="w-4 h-4" />
-                  <span>
-                    {loading ? 'Verifying Role & Credentials...' : `Sign In as ${activePortal.label}`}
-                  </span>
-                </button>
-              </form>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                      {selectedRole === 'admin' ? 'Administrator Password' : 'Admin-Provided Password'}
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder={
+                          selectedRole === 'admin'
+                            ? 'Enter sole Administrator password'
+                            : 'Enter the password issued by your System Administrator'
+                        }
+                        className="w-full px-3 py-2 pr-10 text-sm border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((v) => !v)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        className="absolute inset-y-0 right-0 px-3 flex items-center text-slate-400 hover:text-slate-700"
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-[#0F766E] hover:bg-[#0D655E] text-white text-sm font-medium rounded-md transition-colors disabled:opacity-50"
+                  >
+                    <ArrowRight className="w-4 h-4" />
+                    <span>
+                      {loading ? 'Verifying Role & Credentials...' : `Sign In as ${activePortal.label}`}
+                    </span>
+                  </button>
+                </form>
+              )}
 
               <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-md flex items-start gap-3">
                 <KeyRound className="w-4 h-4 text-slate-600 shrink-0 mt-0.5" />

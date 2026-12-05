@@ -12,6 +12,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
+import { PasswordStrengthMeter } from './PasswordStrengthMeter.tsx';
 import {
   PROFESSION_OPTIONS,
   type AdminClaimRequest,
@@ -532,8 +533,8 @@ export const AuditLedgerGovernanceView: React.FC<Props> = ({ currentUser, onCurr
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
+            <div className="space-y-2">
+              <label className="block text-xs font-medium text-slate-700">
                 Password Override (leave blank to auto-generate 14-char password)
               </label>
               <input
@@ -544,6 +545,7 @@ export const AuditLedgerGovernanceView: React.FC<Props> = ({ currentUser, onCurr
                 onChange={(e) => setNewPassword(e.target.value)}
                 className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-md"
               />
+              {newPassword.trim().length > 0 && <PasswordStrengthMeter password={newPassword} />}
             </div>
 
             <button
@@ -582,6 +584,9 @@ export const AuditLedgerGovernanceView: React.FC<Props> = ({ currentUser, onCurr
                         )}
                         {u.must_change_password === 1 && (
                           <span className="text-[11px] font-medium text-amber-700">Temp Password</span>
+                        )}
+                        {u.mfa_enabled && (
+                          <span className="text-[11px] font-medium text-emerald-700">2FA Enabled</span>
                         )}
                       </div>
                       <p className="text-slate-600 mt-0.5">

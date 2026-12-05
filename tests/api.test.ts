@@ -8,6 +8,8 @@ import { initDatabase } from '../src/server/db.js';
 import { compareRegulatoryVersions, computeLineDiff } from '../src/server/diffEngine.js';
 import { verifyAuditLedgerIntegrity } from '../src/server/auditLedger.js';
 import { getRiskBand } from '../src/types/grc.js';
+import { evaluatePasswordStrength, generateClientSecurePassword } from '../src/lib/passwordPolicy.js';
+import { generateTotpCode } from '../src/server/totp.js';
 
 async function runTests() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'regulens-test-'));
@@ -661,7 +663,158 @@ async function runTests() {
     assert.equal(postClaimLedgerVerify.json.valid, true);
     console.log('✓ Test 17 passed: Approval-gated Admin Claim workflow, status checks, RBAC & transfer integrity');
 
-    console.log('\nAll 17 ReguLens AI backend security & functional tests passed.');
+    const generatedA = generateClientSecurePassword(16);
+    const generatedB = generateClientSecurePassword(16);
+    assert.equal(generatedA.length, 16);
+    assert.notEqual(generatedA, generatedB);
+    assert.equal(evaluatePasswordStrength(generatedA).valid, true);
+    assert.equal(evaluatePasswordStrength(generatedB).valid, true);
+    console.log('✓ Test 18 passed: Client secure password generator satisfies all 5 strength rules');
+
+    // 19. TOTP MFA lifecycle: status, setup, enable, 2-step login challenge, token purpose isolation & disable
+    const mfaInitialStatus = await req('/auth/mfa/status', {
+      headers: { Authorization: `Bearer ${newAdminToken}` },
+    });
+    assert.equal(mfaInitialStatus.status, 200);
+    assert.equal(mfaInitialStatus.json.mfa_enabled, false);
+
+    const mfaSetup = await req('/auth/mfa/setup', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${newAdminToken}` },
+    });
+    assert.equal(mfaSetup.status, 200);
+    const mfaSecret = String(mfaSetup.json.secret || '');
+    const otpauthUri = String(mfaSetup.json.otpauth_uri || '');
+    assert.ok(mfaSecret.length >= 16);
+    assert.ok(otpauthUri.startsWith('otpauth://totp/'));
+
+    // MFA remains disabled until verified with a valid 6-digit TOTP code
+    const mfaBeforeVerify = await req('/auth/mfa/status', {
+      headers: { Authorization: `Bearer ${newAdminToken}` },
+    });
+    assert.equal(mfaBeforeVerify.json.mfa_enabled, false);
+
+    const mfaBadEnable = await req('/auth/mfa/enable', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${newAdminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: '000000' }),
+    });
+    assert.equal(mfaBadEnable.status, 401);
+
+    const validEnableCode = generateTotpCode(mfaSecret);
+    const mfaEnableOk = await req('/auth/mfa/enable', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${newAdminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: validEnableCode }),
+    });
+    assert.equal(mfaEnableOk.status, 200);
+    assert.equal(mfaEnableOk.json.mfa_enabled, true);
+    assert.equal((mfaEnableOk.json.user as { mfa_enabled: boolean }).mfa_enabled, true);
+
+    // Password-only login now issues an MFA challenge instead of an access JWT
+    const mfaLoginStep1 = await req('/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        identifier: 'ADMIN-0001',
+        password: 'PriyaAdminPassword!99',
+        role: 'admin',
+      }),
+    });
+    assert.equal(mfaLoginStep1.status, 200);
+    assert.equal(mfaLoginStep1.json.mfa_required, true);
+    assert.equal(mfaLoginStep1.json.token, undefined);
+    const mfaChallengeToken = String(mfaLoginStep1.json.mfa_token || '');
+    assert.ok(mfaChallengeToken.length > 20);
+
+    // MFA challenge JWT must not be accepted as a regular API Bearer token
+    const mfaChallengeRejectedOnApi = await req('/auth/me', {
+      headers: { Authorization: `Bearer ${mfaChallengeToken}` },
+    });
+    assert.equal(mfaChallengeRejectedOnApi.status, 401);
+
+    // Invalid TOTP code on /auth/login/mfa is rejected
+    const mfaLoginBadCode = await req('/auth/login/mfa', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mfa_token: mfaChallengeToken, code: '000000' }),
+    });
+    assert.equal(mfaLoginBadCode.status, 401);
+
+    // Valid TOTP code completes login and issues full JWT
+    const validLoginCode = generateTotpCode(mfaSecret);
+    const mfaLoginStep2 = await req('/auth/login/mfa', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mfa_token: mfaChallengeToken, code: validLoginCode }),
+    });
+    assert.equal(mfaLoginStep2.status, 200);
+    const mfaAuthedToken = String(mfaLoginStep2.json.token || '');
+    assert.ok(mfaAuthedToken.length > 20);
+    assert.equal((mfaLoginStep2.json.user as { mfa_enabled: boolean }).mfa_enabled, true);
+
+    // Verify /users never leaks encrypted MFA secrets
+    const usersCheck = await req('/users', {
+      headers: { Authorization: `Bearer ${mfaAuthedToken}` },
+    });
+    assert.equal(usersCheck.status, 200);
+    const adminRowInUsers = (usersCheck.json.users as Array<Record<string, unknown>>).find(
+      (u) => u.work_id === 'ADMIN-0001'
+    );
+    assert.ok(adminRowInUsers);
+    assert.equal(adminRowInUsers.mfa_enabled, true);
+    assert.equal(adminRowInUsers.mfa_secret_enc, undefined);
+    assert.equal(adminRowInUsers.mfa_pending_secret_enc, undefined);
+
+    // Disabling MFA rejects wrong password or wrong TOTP code
+    const mfaDisableWrongPass = await req('/auth/mfa/disable', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mfaAuthedToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ current_password: 'WrongPassword123!', code: generateTotpCode(mfaSecret) }),
+    });
+    assert.equal(mfaDisableWrongPass.status, 401);
+
+    const mfaDisableWrongCode = await req('/auth/mfa/disable', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mfaAuthedToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ current_password: 'PriyaAdminPassword!99', code: '000000' }),
+    });
+    assert.equal(mfaDisableWrongCode.status, 401);
+
+    // Disabling MFA succeeds when both current password and TOTP code are valid
+    const mfaDisableOk = await req('/auth/mfa/disable', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mfaAuthedToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        current_password: 'PriyaAdminPassword!99',
+        code: generateTotpCode(mfaSecret),
+      }),
+    });
+    assert.equal(mfaDisableOk.status, 200);
+    assert.equal(mfaDisableOk.json.mfa_enabled, false);
+
+    // Single-step password login works again after disabling MFA
+    const postDisableLogin = await req('/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        identifier: 'ADMIN-0001',
+        password: 'PriyaAdminPassword!99',
+        role: 'admin',
+      }),
+    });
+    assert.equal(postDisableLogin.status, 200);
+    assert.equal(postDisableLogin.json.mfa_required, undefined);
+    assert.ok(typeof postDisableLogin.json.token === 'string');
+
+    const postMfaLedgerVerify = await req('/audit-events/verify', {
+      headers: { Authorization: `Bearer ${String(postDisableLogin.json.token)}` },
+    });
+    assert.equal(postMfaLedgerVerify.status, 200);
+    assert.equal(postMfaLedgerVerify.json.valid, true);
+    console.log('✓ Test 19 passed: TOTP MFA setup, enable, 2-step login challenge, token isolation, disable & ledger integrity');
+
+    console.log('\nAll 19 ReguLens AI backend security & functional tests passed.');
   } finally {
     server.close();
     db.close();

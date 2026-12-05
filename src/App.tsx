@@ -19,11 +19,16 @@ import {
   X,
   Eye,
   EyeOff,
+  Wand2,
+  Copy,
+  Check,
+  Smartphone,
 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate.tsx';
+import { MfaSetupModal } from './components/MfaSetupModal.tsx';
 import { PasswordStrengthMeter } from './components/PasswordStrengthMeter.tsx';
 import { OverviewView, type NavSection } from './components/OverviewView.tsx';
-import { evaluatePasswordStrength } from './lib/passwordPolicy.ts';
+import { evaluatePasswordStrength, generateClientSecurePassword } from './lib/passwordPolicy.ts';
 import { RoleLandingView } from './components/RoleLandingView.tsx';
 import { RegulatorySourcesView } from './components/RegulatorySourcesView.tsx';
 import { ObligationsControlsView } from './components/ObligationsControlsView.tsx';
@@ -93,18 +98,40 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [activeSection, setActiveSection] = useState<NavSection>('role-landing-view');
 
-  // Self-service password change state
+  // Self-service password & MFA modals
   const [showPasswordModal, setShowPasswordModal] = useState(false);
+  const [showMfaModal, setShowMfaModal] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [showCurrentPw, setShowCurrentPw] = useState(false);
   const [showNewPw, setShowNewPw] = useState(false);
+  const [copiedGeneratedPw, setCopiedGeneratedPw] = useState(false);
   const [pwError, setPwError] = useState<string | null>(null);
   const [pwNotice, setPwNotice] = useState<string | null>(null);
 
   const newPwEval = evaluatePasswordStrength(newPassword);
   const passwordsMatch = newPassword.length > 0 && newPassword === confirmNewPassword;
+
+  function handleGenerateNewPassword() {
+    const generated = generateClientSecurePassword(16);
+    setNewPassword(generated);
+    setConfirmNewPassword('');
+    setShowNewPw(true);
+    setCopiedGeneratedPw(false);
+    setPwError(null);
+  }
+
+  async function handleCopyGeneratedPassword() {
+    if (!newPassword) return;
+    try {
+      await navigator.clipboard.writeText(newPassword);
+      setCopiedGeneratedPw(true);
+      setTimeout(() => setCopiedGeneratedPw(false), 2000);
+    } catch {
+      setCopiedGeneratedPw(false);
+    }
+  }
 
   async function checkBootstrapStatus() {
     try {
@@ -127,6 +154,7 @@ export default function App() {
     setCurrentUser(null);
     setActiveSection('role-landing-view');
     setShowPasswordModal(false);
+    setShowMfaModal(false);
     checkBootstrapStatus();
   }
 
@@ -228,27 +256,48 @@ export default function App() {
             <p className="text-slate-300 truncate text-[11px] mt-0.5">{currentUser.profession}</p>
             <p className="text-slate-400 truncate font-mono text-[11px]">{currentUser.email}</p>
           </div>
-          <div className="grid grid-cols-2 gap-1.5">
+          <div className="space-y-1.5">
             <button
               type="button"
-              onClick={() => {
-                setPwError(null);
-                setPwNotice(null);
-                setShowPasswordModal((v) => !v);
-              }}
-              className="flex items-center justify-center gap-1 px-2 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-md transition-colors text-[11px]"
+              onClick={() => setShowMfaModal(true)}
+              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-md transition-colors text-[11px]"
             >
-              <KeyRound className="w-3 h-3" />
-              <span>Password</span>
+              <span className="flex items-center gap-1.5">
+                <Smartphone className="w-3 h-3 text-[#2DD4BF]" />
+                <span>MFA (TOTP)</span>
+              </span>
+              <span
+                className={`font-mono text-[10px] px-1.5 py-0.5 rounded ${
+                  currentUser.mfa_enabled
+                    ? 'bg-emerald-900/80 text-emerald-300'
+                    : 'bg-slate-700 text-slate-300'
+                }`}
+              >
+                {currentUser.mfa_enabled ? 'ON' : 'OFF'}
+              </span>
             </button>
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="flex items-center justify-center gap-1 px-2 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-md transition-colors text-[11px]"
-            >
-              <LogOut className="w-3 h-3" />
-              <span>Sign Out</span>
-            </button>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setPwError(null);
+                  setPwNotice(null);
+                  setShowPasswordModal((v) => !v);
+                }}
+                className="flex items-center justify-center gap-1 px-2 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-md transition-colors text-[11px]"
+              >
+                <KeyRound className="w-3 h-3" />
+                <span>Password</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="flex items-center justify-center gap-1 px-2 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-md transition-colors text-[11px]"
+              >
+                <LogOut className="w-3 h-3" />
+                <span>Sign Out</span>
+              </button>
+            </div>
           </div>
         </div>
       </aside>
@@ -354,9 +403,35 @@ export default function App() {
                   </div>
 
                   <div className="space-y-2.5">
-                    <label className="block text-xs font-medium text-slate-700">
-                      New Password
-                    </label>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="block text-xs font-medium text-slate-700">
+                        New Password
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        {newPassword.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={handleCopyGeneratedPassword}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded transition-colors"
+                          >
+                            {copiedGeneratedPw ? (
+                              <Check className="w-3 h-3 text-emerald-700" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            <span>{copiedGeneratedPw ? 'Copied' : 'Copy'}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleGenerateNewPassword}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-[#0F766E] bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded transition-colors"
+                        >
+                          <Wand2 className="w-3 h-3" />
+                          <span>Generate Secure Password</span>
+                        </button>
+                      </div>
+                    </div>
                     <div className="relative">
                       <input
                         type={showNewPw ? 'text' : 'password'}
@@ -386,7 +461,7 @@ export default function App() {
                     <input
                       type={showNewPw ? 'text' : 'password'}
                       required
-                      placeholder="Re-enter new password"
+                      placeholder="Re-enter new password to confirm"
                       value={confirmNewPassword}
                       onChange={(e) => setConfirmNewPassword(e.target.value)}
                       className={`w-full px-3 py-2 text-sm border rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700 ${
@@ -397,6 +472,11 @@ export default function App() {
                     />
                     {confirmNewPassword.length > 0 && !passwordsMatch && (
                       <p className="text-[11px] text-red-700 mt-1">Passwords do not match.</p>
+                    )}
+                    {newPassword.length > 0 && confirmNewPassword.length === 0 && (
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Re-enter the password above to confirm before saving.
+                      </p>
                     )}
                   </div>
 
@@ -422,6 +502,15 @@ export default function App() {
                 </form>
               </div>
             </div>
+          )}
+
+          {showMfaModal && (
+            <MfaSetupModal
+              isOpen={showMfaModal}
+              onClose={() => setShowMfaModal(false)}
+              currentUser={currentUser}
+              onUserUpdated={setCurrentUser}
+            />
           )}
 
           {activeSection === 'role-landing-view' && (

@@ -39,6 +39,9 @@ export function initDatabase(customPath?: string): Database.Database {
       password_hash TEXT NOT NULL,
       password_salt TEXT NOT NULL,
       active INTEGER NOT NULL DEFAULT 1,
+      mfa_enabled BOOLEAN NOT NULL DEFAULT 0 CHECK(mfa_enabled IN (0, 1)),
+      mfa_secret_enc TEXT,
+      mfa_pending_secret_enc TEXT,
       created_at TEXT NOT NULL,
       FOREIGN KEY (tenant_id) REFERENCES tenants(id)
     );
@@ -524,6 +527,9 @@ export function initDatabase(customPath?: string): Database.Database {
           password_hash TEXT NOT NULL,
           password_salt TEXT NOT NULL,
           active INTEGER NOT NULL DEFAULT 1,
+          mfa_enabled BOOLEAN NOT NULL DEFAULT 0 CHECK(mfa_enabled IN (0, 1)),
+          mfa_secret_enc TEXT,
+          mfa_pending_secret_enc TEXT,
           created_at TEXT NOT NULL,
           FOREIGN KEY (tenant_id) REFERENCES tenants(id)
         );
@@ -535,6 +541,21 @@ export function initDatabase(customPath?: string): Database.Database {
     });
     migrateUsers();
     db.pragma('foreign_keys = ON');
+  }
+
+  // Safe additive migration for existing databases adding MFA / TOTP columns
+  const existingUserCols = (
+    db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>
+  ).map((c) => c.name);
+
+  if (!existingUserCols.includes('mfa_enabled')) {
+    db.exec('ALTER TABLE users ADD COLUMN mfa_enabled BOOLEAN NOT NULL DEFAULT 0 CHECK(mfa_enabled IN (0, 1))');
+  }
+  if (!existingUserCols.includes('mfa_secret_enc')) {
+    db.exec('ALTER TABLE users ADD COLUMN mfa_secret_enc TEXT');
+  }
+  if (!existingUserCols.includes('mfa_pending_secret_enc')) {
+    db.exec('ALTER TABLE users ADD COLUMN mfa_pending_secret_enc TEXT');
   }
 
   // Enforce strictly ONE admin account per tenant + unique work_id per tenant

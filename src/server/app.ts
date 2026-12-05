@@ -18,9 +18,18 @@ import {
   hashPassword,
   requireRoles,
   signAuthToken,
+  signMfaChallengeToken,
+  verifyMfaChallengeToken,
   verifyPassword,
   type AuthenticatedRequest,
 } from './auth.js';
+import {
+  buildOtpAuthUri,
+  decryptMfaSecret,
+  encryptMfaSecret,
+  generateTotpSecret,
+  verifyTotpCode,
+} from './totp.js';
 import {
   compareRegulatoryVersions,
   computeLineDiff,
@@ -147,6 +156,7 @@ export function createApiRouter(db: Database.Database): express.Router {
       department: 'Platform Security & Governance',
       must_change_password: 0,
       active: 1,
+      mfa_enabled: false,
       created_at: now,
     };
 
@@ -188,6 +198,7 @@ export function createApiRouter(db: Database.Database): express.Router {
           department: 'Regulatory Compliance',
           must_change_password: 0,
           active: 1,
+          mfa_enabled: false,
           created_at: now,
         });
       }
@@ -212,6 +223,7 @@ export function createApiRouter(db: Database.Database): express.Router {
           department: 'Internal Audit & Assurance',
           must_change_password: 0,
           active: 1,
+          mfa_enabled: false,
           created_at: now,
         });
       }
@@ -230,13 +242,14 @@ export function createApiRouter(db: Database.Database): express.Router {
     res.status(201).json({ token, user: adminUser, team_accounts: createdUsers });
   });
 
-  // Login (supports Work ID or Email + Password, with optional role portal enforcement)
+  // Login (supports Work ID or Email + Password, with optional role portal enforcement and TOTP MFA challenge)
   router.post('/auth/login', (req, res) => {
-    const { identifier, email, password, role } = req.body as {
+    const { identifier, email, password, role, totp_code } = req.body as {
       identifier?: string;
       email?: string;
       password?: string;
       role?: UserRole;
+      totp_code?: string;
     };
     const rawIdentifier = (identifier || email || '').trim();
     if (!rawIdentifier || !password) {
@@ -247,7 +260,12 @@ export function createApiRouter(db: Database.Database): express.Router {
     const row = db
       .prepare('SELECT * FROM users WHERE LOWER(email) = ? OR UPPER(work_id) = ?')
       .get(rawIdentifier.toLowerCase(), rawIdentifier.toUpperCase()) as
-      | (AuthUser & { password_hash: string; password_salt: string })
+      | (Omit<AuthUser, 'mfa_enabled'> & {
+          password_hash: string;
+          password_salt: string;
+          mfa_enabled?: number | boolean;
+          mfa_secret_enc?: string | null;
+        })
       | undefined;
 
     if (!row || !verifyPassword(password, row.password_hash, row.password_salt)) {
@@ -267,6 +285,35 @@ export function createApiRouter(db: Database.Database): express.Router {
       return;
     }
 
+    const mfaEnabled = Boolean(row.mfa_enabled);
+    if (mfaEnabled) {
+      if (!totp_code || totp_code.trim().length === 0) {
+        const mfaToken = signMfaChallengeToken(row.id, row.tenant_id);
+        res.json({
+          mfa_required: true,
+          mfa_token: mfaToken,
+          user_preview: {
+            work_id: row.work_id,
+            email: row.email,
+            full_name: row.full_name,
+            profession: row.profession,
+          },
+        });
+        return;
+      }
+
+      if (!row.mfa_secret_enc) {
+        res.status(500).json({ error: 'MFA configuration is incomplete for this account.' });
+        return;
+      }
+
+      const secret = decryptMfaSecret(row.mfa_secret_enc, row.id);
+      if (!verifyTotpCode(secret, totp_code)) {
+        res.status(401).json({ error: 'Invalid 6-digit authenticator code.' });
+        return;
+      }
+    }
+
     const user: AuthUser = {
       id: row.id,
       tenant_id: row.tenant_id,
@@ -278,6 +325,7 @@ export function createApiRouter(db: Database.Database): express.Router {
       department: row.department,
       must_change_password: row.must_change_password ?? 0,
       active: row.active,
+      mfa_enabled: mfaEnabled,
       created_at: row.created_at,
     };
 
@@ -293,6 +341,75 @@ export function createApiRouter(db: Database.Database): express.Router {
         work_id: user.work_id,
         profession: user.profession,
         role_portal: role || user.role,
+        mfa_verified: mfaEnabled,
+      },
+    });
+
+    const token = signAuthToken(user);
+    res.json({ token, user });
+  });
+
+  // Second-factor TOTP verification for accounts with mfa_enabled = true
+  router.post('/auth/login/mfa', (req, res) => {
+    const { mfa_token, code } = req.body as { mfa_token?: string; code?: string };
+    if (!mfa_token || !code) {
+      res.status(400).json({ error: 'MFA challenge token and 6-digit code are required.' });
+      return;
+    }
+
+    const challenge = verifyMfaChallengeToken(mfa_token);
+    if (!challenge) {
+      res.status(401).json({ error: 'MFA verification session expired. Please sign in with your password again.' });
+      return;
+    }
+
+    const row = db
+      .prepare('SELECT * FROM users WHERE id = ? AND tenant_id = ?')
+      .get(challenge.sub, challenge.tenant_id) as
+      | (Omit<AuthUser, 'mfa_enabled'> & {
+          mfa_enabled?: number | boolean;
+          mfa_secret_enc?: string | null;
+        })
+      | undefined;
+
+    if (!row || row.active !== 1 || !row.mfa_enabled || !row.mfa_secret_enc) {
+      res.status(401).json({ error: 'Account is inactive or MFA is no longer active.' });
+      return;
+    }
+
+    const secret = decryptMfaSecret(row.mfa_secret_enc, row.id);
+    if (!verifyTotpCode(secret, code)) {
+      res.status(401).json({ error: 'Invalid 6-digit authenticator code. Check your device clock and try again.' });
+      return;
+    }
+
+    const user: AuthUser = {
+      id: row.id,
+      tenant_id: row.tenant_id,
+      work_id: row.work_id,
+      email: row.email,
+      full_name: row.full_name,
+      role: row.role,
+      profession: row.profession,
+      department: row.department,
+      must_change_password: row.must_change_password ?? 0,
+      active: row.active,
+      mfa_enabled: true,
+      created_at: row.created_at,
+    };
+
+    recordAuditEvent(db, {
+      tenantId: user.tenant_id,
+      actorId: user.id,
+      actorEmail: user.email,
+      actorRole: user.role,
+      action: 'auth.login',
+      resourceType: 'session',
+      resourceId: user.id,
+      payload: {
+        work_id: user.work_id,
+        profession: user.profession,
+        mfa_verified: true,
       },
     });
 
@@ -500,14 +617,166 @@ export function createApiRouter(db: Database.Database): express.Router {
     res.json({ user: req.user });
   });
 
+  // Self-service TOTP MFA status, setup, enable, and disable routes
+  router.get('/auth/mfa/status', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({ mfa_enabled: Boolean(req.user!.mfa_enabled) });
+  });
+
+  router.post('/auth/mfa/setup', requireAuth, (req: AuthenticatedRequest, res) => {
+    const secret = generateTotpSecret(20);
+    const encryptedPending = encryptMfaSecret(secret, req.user!.id);
+
+    db.prepare('UPDATE users SET mfa_pending_secret_enc = ? WHERE id = ? AND tenant_id = ?').run(
+      encryptedPending,
+      req.user!.id,
+      req.user!.tenant_id
+    );
+
+    const otpauthUri = buildOtpAuthUri({
+      issuer: 'ReguLens AI',
+      accountName: req.user!.email,
+      secret,
+      digits: 6,
+      periodSeconds: 30,
+    });
+
+    recordAuditEvent(db, {
+      tenantId: req.user!.tenant_id,
+      actorId: req.user!.id,
+      actorEmail: req.user!.email,
+      actorRole: req.user!.role,
+      action: 'auth.mfa_setup_initiated',
+      resourceType: 'user',
+      resourceId: req.user!.id,
+    });
+
+    res.json({
+      secret,
+      otpauth_uri: otpauthUri,
+      issuer: 'ReguLens AI',
+      account_name: req.user!.email,
+      period_seconds: 30,
+      digits: 6,
+    });
+  });
+
+  router.post('/auth/mfa/enable', requireAuth, (req: AuthenticatedRequest, res) => {
+    const { code } = req.body as { code?: string };
+    if (!code || code.trim().length === 0) {
+      res.status(400).json({ error: '6-digit verification code from your authenticator app is required.' });
+      return;
+    }
+
+    const row = db
+      .prepare('SELECT mfa_pending_secret_enc FROM users WHERE id = ? AND tenant_id = ?')
+      .get(req.user!.id, req.user!.tenant_id) as { mfa_pending_secret_enc: string | null } | undefined;
+
+    if (!row || !row.mfa_pending_secret_enc) {
+      res.status(400).json({ error: 'No pending MFA setup found. Generate a new setup secret first.' });
+      return;
+    }
+
+    const secret = decryptMfaSecret(row.mfa_pending_secret_enc, req.user!.id);
+    if (!verifyTotpCode(secret, code)) {
+      res.status(401).json({ error: 'Invalid 6-digit verification code. Verify the code and try again.' });
+      return;
+    }
+
+    db.prepare(
+      'UPDATE users SET mfa_enabled = 1, mfa_secret_enc = mfa_pending_secret_enc, mfa_pending_secret_enc = NULL WHERE id = ? AND tenant_id = ?'
+    ).run(req.user!.id, req.user!.tenant_id);
+
+    const updatedUser: AuthUser = {
+      ...req.user!,
+      mfa_enabled: true,
+    };
+
+    recordAuditEvent(db, {
+      tenantId: req.user!.tenant_id,
+      actorId: req.user!.id,
+      actorEmail: req.user!.email,
+      actorRole: req.user!.role,
+      action: 'auth.mfa_enabled',
+      resourceType: 'user',
+      resourceId: req.user!.id,
+      afterState: { mfa_enabled: true },
+    });
+
+    res.json({ mfa_enabled: true, user: updatedUser });
+  });
+
+  router.post('/auth/mfa/disable', requireAuth, (req: AuthenticatedRequest, res) => {
+    const { current_password, code } = req.body as { current_password?: string; code?: string };
+    if (!current_password || !code) {
+      res.status(400).json({ error: 'Current password and 6-digit authenticator code are required to disable MFA.' });
+      return;
+    }
+
+    const row = db
+      .prepare(
+        'SELECT password_hash, password_salt, mfa_enabled, mfa_secret_enc FROM users WHERE id = ? AND tenant_id = ?'
+      )
+      .get(req.user!.id, req.user!.tenant_id) as
+      | {
+          password_hash: string;
+          password_salt: string;
+          mfa_enabled: number | boolean;
+          mfa_secret_enc: string | null;
+        }
+      | undefined;
+
+    if (!row || !verifyPassword(current_password, row.password_hash, row.password_salt)) {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+
+    if (!row.mfa_enabled || !row.mfa_secret_enc) {
+      res.status(409).json({ error: 'MFA is not currently enabled on this account.' });
+      return;
+    }
+
+    const secret = decryptMfaSecret(row.mfa_secret_enc, req.user!.id);
+    if (!verifyTotpCode(secret, code)) {
+      res.status(401).json({ error: 'Invalid 6-digit authenticator code.' });
+      return;
+    }
+
+    db.prepare(
+      'UPDATE users SET mfa_enabled = 0, mfa_secret_enc = NULL, mfa_pending_secret_enc = NULL WHERE id = ? AND tenant_id = ?'
+    ).run(req.user!.id, req.user!.tenant_id);
+
+    const updatedUser: AuthUser = {
+      ...req.user!,
+      mfa_enabled: false,
+    };
+
+    recordAuditEvent(db, {
+      tenantId: req.user!.tenant_id,
+      actorId: req.user!.id,
+      actorEmail: req.user!.email,
+      actorRole: req.user!.role,
+      action: 'auth.mfa_disabled',
+      resourceType: 'user',
+      resourceId: req.user!.id,
+      beforeState: { mfa_enabled: true },
+      afterState: { mfa_enabled: false },
+    });
+
+    res.json({ mfa_enabled: false, user: updatedUser });
+  });
+
   // Admin: Single-Admin User & Profession Credential Governance
   router.get('/users', requireAuth, requireRoles(db, ['admin']), (req: AuthenticatedRequest, res) => {
-    const users = db
+    const rawUsers = db
       .prepare(
-        `SELECT id, tenant_id, work_id, email, full_name, role, profession, department, must_change_password, active, created_at
+        `SELECT id, tenant_id, work_id, email, full_name, role, profession, department, must_change_password, active, mfa_enabled, created_at
          FROM users WHERE tenant_id = ? ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at DESC`
       )
-      .all(req.user!.tenant_id);
+      .all(req.user!.tenant_id) as Array<Omit<AuthUser, 'mfa_enabled'> & { mfa_enabled?: number | boolean }>;
+    const users = rawUsers.map((u) => ({
+      ...u,
+      mfa_enabled: Boolean(u.mfa_enabled),
+    }));
     res.json({ users });
   });
 
@@ -624,6 +893,7 @@ export function createApiRouter(db: Database.Database): express.Router {
         department: resolvedDepartment,
         must_change_password: mustChange,
         active: 1,
+        mfa_enabled: false,
         created_at: now,
       },
       generated_work_id: workId,
@@ -817,7 +1087,8 @@ export function createApiRouter(db: Database.Database): express.Router {
           if (currentAdmin && existingApplicant && existingApplicant.id === currentAdmin.id) {
             db.prepare(
               `UPDATE users
-               SET full_name = ?, department = ?, password_hash = ?, password_salt = ?, must_change_password = 0, active = 1
+               SET full_name = ?, department = ?, password_hash = ?, password_salt = ?, must_change_password = 0, active = 1,
+                   mfa_enabled = 0, mfa_secret_enc = NULL, mfa_pending_secret_enc = NULL
                WHERE id = ? AND tenant_id = ?`
             ).run(
               claimRow.applicant_name,
@@ -843,7 +1114,8 @@ export function createApiRouter(db: Database.Database): express.Router {
               db.prepare(
                 `UPDATE users
                  SET role = 'admin', work_id = 'ADMIN-0001', full_name = ?, profession = 'System Administrator',
-                     department = ?, password_hash = ?, password_salt = ?, must_change_password = 0, active = 1
+                     department = ?, password_hash = ?, password_salt = ?, must_change_password = 0, active = 1,
+                     mfa_enabled = 0, mfa_secret_enc = NULL, mfa_pending_secret_enc = NULL
                  WHERE id = ? AND tenant_id = ?`
               ).run(
                 claimRow.applicant_name,
@@ -895,12 +1167,16 @@ export function createApiRouter(db: Database.Database): express.Router {
         )
         .get(claimRow.id, tenantId);
 
-      const updatedCurrentUser = db
+      const rawCurrentUser = db
         .prepare(
-          `SELECT id, tenant_id, work_id, email, full_name, role, profession, department, must_change_password, active, created_at
+          `SELECT id, tenant_id, work_id, email, full_name, role, profession, department, must_change_password, active, mfa_enabled, created_at
            FROM users WHERE id = ? AND tenant_id = ?`
         )
-        .get(req.user!.id, tenantId) as AuthUser;
+        .get(req.user!.id, tenantId) as Omit<AuthUser, 'mfa_enabled'> & { mfa_enabled?: number | boolean };
+      const updatedCurrentUser: AuthUser = {
+        ...rawCurrentUser,
+        mfa_enabled: Boolean(rawCurrentUser.mfa_enabled),
+      };
 
       recordAuditEvent(db, {
         tenantId,
